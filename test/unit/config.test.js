@@ -74,7 +74,7 @@ describe("Configuration constants", () => {
   });
 
   it("all upstream URLs are valid HTTPS URLs", () => {
-    for (const tmpl of UPSTREAM_SERVERS) {
+    for (const { address: tmpl } of UPSTREAM_SERVERS) {
       const resolved = tmpl.replace("{PROFILE_ID}", "aabbcc");
       expect(() => new URL(resolved)).not.toThrow();
       expect(new URL(resolved).protocol).toBe("https:");
@@ -89,7 +89,7 @@ describe("Configuration constants", () => {
     // {PROFILE_ID} is an optional placeholder supported by buildUpstreamUrl().
     // Default upstream entries do not use it; profile-based resolvers (e.g. NextDNS)
     // can add it. We only assert that every URL is a valid HTTPS string.
-    for (const tmpl of UPSTREAM_SERVERS) {
+    for (const { address: tmpl } of UPSTREAM_SERVERS) {
       expect(tmpl).toMatch(/^https:\/\//i);
     }
   });

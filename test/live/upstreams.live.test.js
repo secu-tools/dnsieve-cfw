@@ -34,7 +34,7 @@ function ask(cfg, index, name, mode) {
 }
 
 it("every default upstream has a test domain it blocks", () => {
-  for (const url of UPSTREAM_SERVERS) {
+  for (const { address: url } of UPSTREAM_SERVERS) {
     expect(UPSTREAM_TEST_DOMAINS[url], `add a test domain for ${url} to test/live/domains.js`).toBeTruthy();
   }
 });

@@ -22,7 +22,12 @@ MIN_NEGATIVE_TTL                 = "600"
 WORKER_CACHE_TTL_SECONDS         = "1800"
 WORKER_BLOCKED_CACHE_TTL_SECONDS = "86400"
 CLIENT_BLOCKED_CACHE_TTL_SECONDS = "86400"
-UPSTREAM_SERVERS                 = '["https://dns.quad9.net/dns-query","https://security.cloudflare-dns.com/dns-query"]'
+UPSTREAM_SERVERS                 = '''[
+  {"address": "https://dns.quad9.net/dns-query",
+   "block_signals": ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]},
+  {"address": "https://security.cloudflare-dns.com/dns-query",
+   "block_signals": ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]}
+]'''
 MAX_DNS_MESSAGE_SIZE             = "65535"
 DEBUG                            = "false"
 

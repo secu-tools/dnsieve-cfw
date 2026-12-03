@@ -107,7 +107,7 @@ describe("getConfig - UPSTREAM_SERVERS parsing", () => {
   it("an unset or blank binding uses the built-in list", () => {
     for (const value of [undefined, null, "", "   "]) {
       const cfg = getConfig({ UPSTREAM_SERVERS: value });
-      expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
+      expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS.map(u => u.address));
       expect(cfg.CONFIG_ERRORS).toEqual([]);
     }
   });

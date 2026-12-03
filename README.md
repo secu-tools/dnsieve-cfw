@@ -123,18 +123,6 @@ Two layers are merged at request time by `getConfig(env)`:
 
 Default value in `wrangler.toml`:
 ```toml
-UPSTREAM_SERVERS = '["https://dns.quad9.net/dns-query","https://security.cloudflare-dns.com/dns-query"]'
-```
-
-- The defaults are two public resolvers (Quad9 + Cloudflare); no account needed.
-- Entries are queried **in parallel**; results are selected in **priority order** (index 0 first).
-- `{PROFILE_ID}` in a template is replaced at request time -- for a profile-based resolver
-  such as NextDNS, add `"https://dns.nextdns.io/{PROFILE_ID}"` as the first entry.
-- To override via the dashboard, set `UPSTREAM_SERVERS` to a JSON array string. An invalid
-  value makes every request fail with HTTP 500 (the log says why).
-- An entry may also be an object with its own [block signals](#block-signals):
-
-```toml
 UPSTREAM_SERVERS = '''[
   {"address": "https://dns.quad9.net/dns-query",
    "block_signals": ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]},
@@ -142,6 +130,14 @@ UPSTREAM_SERVERS = '''[
    "block_signals": ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]}
 ]'''
 ```
+
+- The defaults are two public resolvers (Quad9 + Cloudflare); no account needed.
+- Entries are queried **in parallel**; results are selected in **priority order** (index 0 first).
+- An entry is a URL, or an object with an `address` and its own [block signals](#block-signals).
+- `{PROFILE_ID}` in a URL is replaced at request time. For NextDNS, add this as the first entry:
+  `{"address": "https://dns.nextdns.io/{PROFILE_ID}", "block_signals": ["ede:15", "ede:16", "ede:17", "null_ip"]}`
+- To override via the dashboard, set `UPSTREAM_SERVERS` to a JSON array string. An invalid
+  value makes every request fail with HTTP 500 (the log says why).
 
 #### Block signals
 
@@ -162,6 +158,14 @@ them, e.g. `"nxdomain+ede:17"`.
 | `none` | Never block (must be the only entry) |
 
 `nxdomain`, `nodata` and `servfail` alone also match normal names.
+
+Suggested values:
+
+| Provider | `block_signals` |
+|---|---|
+| Quad9 | `["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]` |
+| Cloudflare 1.1.1.2 / 1.1.1.3 | `["ede:15", "ede:16", "ede:17", "null_ip", "refused"]` |
+| NextDNS, AdGuard DNS | `["ede:15", "ede:16", "ede:17", "null_ip"]` |
 
 ### Cache TTLs
 

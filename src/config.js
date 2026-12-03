@@ -47,15 +47,20 @@ export const CLIENT_BLOCKED_CACHE_TTL_SECONDS = 86400;
 // {PROFILE_ID} is substituted at request time via buildUpstreamUrl().
 //
 // To use a profile-based resolver (e.g. NextDNS), add it as the first entry:
-//   "https://dns.nextdns.io/{PROFILE_ID}",
+//   { address: "https://dns.nextdns.io/{PROFILE_ID}",
+//     block_signals: ["ede:15", "ede:16", "ede:17", "null_ip"] },
 //
-// An entry is either the URL alone, or an object with its own block signals
-// (see README, Block signals):
-//   { address: "https://dns.quad9.net/dns-query",
-//     block_signals: ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"] }
+// An entry is either the URL alone, which uses the default block signals, or
+// an object with its own (see README, Block signals).
 export const UPSTREAM_SERVERS = [
-  "https://dns.quad9.net/dns-query",
-  "https://security.cloudflare-dns.com/dns-query",
+  {
+    address: "https://dns.quad9.net/dns-query",
+    block_signals: ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"],
+  },
+  {
+    address: "https://security.cloudflare-dns.com/dns-query",
+    block_signals: ["ede:15", "ede:16", "ede:17", "null_ip", "refused"],
+  },
 ];
 
 

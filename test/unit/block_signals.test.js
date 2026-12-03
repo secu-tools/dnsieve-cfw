@@ -33,7 +33,8 @@ import {
   inspectWireResponse,
 } from "../../src/signals.js";
 import { parseIP, parsePrefix, isPublicUnicast, formatPrefix } from "../../src/ip.js";
-import { getConfig } from "../../src/config.js";
+import { env } from "cloudflare:workers";
+import { getConfig, UPSTREAM_SERVERS } from "../../src/config.js";
 import { INFLIGHT_REFRESH } from "../../src/handler.js";
 import { asWireUpstream, wireReply } from "../helpers/wire.js";
 import { buildDnsQueryWithDo } from "../../src/dns.js";
@@ -317,6 +318,39 @@ describe("matching on whole replies", () => {
 // Configuration
 // ---------------------------------------------------------------------------
 
+// The suggested signals for each provider, checked against the replies those
+// providers were seen to send for blocked and normal names.
+describe("suggested provider signals", () => {
+  const quad9 = set("ede:15", "ede:16", "ede:17", "nxdomain_no_soa");
+  const cloudflare = set("ede:15", "ede:16", "ede:17", "null_ip", "refused");
+  const nextdns = set("ede:15", "ede:16", "ede:17", "null_ip");
+  const nxdomain = reply("x.example", 1, { rcode: 3, soa: 1 });
+  const nodata = reply("x.example", 15, { soa: 1 });
+  const cases = [
+    ["Quad9 block: NXDOMAIN, no SOA, EDE 17", quad9, reply("x.example", 1, { rcode: 3, ede: [17] }), true],
+    ["Quad9 NXDOMAIN", quad9, nxdomain, false],
+    ["Quad9 NODATA", quad9, nodata, false],
+    ["Cloudflare A block: 0.0.0.0, EDE 16", cloudflare, reply("x.example", 1, { answers: [A("0.0.0.0")], ede: [16] }), true],
+    ["Cloudflare AAAA block: ::, EDE 16", cloudflare, reply("x.example", 28, { answers: [AAAA("::")], ede: [16] }), true],
+    ["Cloudflare MX block: REFUSED", cloudflare, reply("x.example", 15, { rcode: 5 }), true],
+    ["Cloudflare HTTPS block: answer with EDE 16", cloudflare, reply("x.example", 1, { answers: [A("192.0.2.1")], ede: [16] }), true],
+    ["Cloudflare NXDOMAIN", cloudflare, nxdomain, false],
+    ["Cloudflare NODATA", cloudflare, nodata, false],
+    ["NextDNS A block: 0.0.0.0, EDE 17", nextdns, reply("x.example", 1, { answers: [A("0.0.0.0")], ede: [17] }), true],
+    ["NextDNS MX block: NODATA, no SOA, EDE 17", nextdns, reply("x.example", 15, { ede: [17] }), true],
+    ["NextDNS NXDOMAIN", nextdns, nxdomain, false],
+    ["NextDNS NODATA", nextdns, nodata, false],
+    ["NextDNS answer", nextdns, reply("x.example", 1, { answers: [A("192.0.2.1")] }), false],
+  ];
+  for (const [name, signals, wire, blocked] of cases) {
+    it(name, () => {
+      const r = inspectWireResponse(wire, signals);
+      expect(r.blocked, `signal ${r.signal || "none"}`).toBe(blocked);
+      expect(r.servfail).toBe(false);
+    });
+  }
+});
+
 describe("UPSTREAM_SERVERS with block_signals", () => {
   it("accepts URL strings and { address, block_signals } objects", () => {
     const cfg = getConfig({ UPSTREAM_SERVERS: JSON.stringify([
@@ -332,10 +366,20 @@ describe("UPSTREAM_SERVERS with block_signals", () => {
     ]);
   });
 
-  it("uses the default signals for the built-in upstream list", () => {
+  it("gives every built-in upstream its own explicit signals", () => {
     const cfg = getConfig({});
     expect(cfg.CONFIG_ERRORS).toEqual([]);
-    expect(cfg.UPSTREAM_BLOCK_SIGNALS).toHaveLength(cfg.UPSTREAM_SERVERS.length);
+    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS.map(u => u.address));
+    expect(cfg.UPSTREAM_BLOCK_SIGNALS.map(signalNames)).toEqual(UPSTREAM_SERVERS.map(u => u.block_signals));
+    for (const u of UPSTREAM_SERVERS) expect(u.block_signals).not.toContain("default");
+  });
+
+  it("wrangler.toml gives every upstream its own explicit signals", () => {
+    expect(getConfig(env).CONFIG_ERRORS).toEqual([]);
+    for (const u of JSON.parse(env.UPSTREAM_SERVERS)) {
+      expect(u.block_signals?.length, u.address ?? u).toBeGreaterThan(0);
+      expect(u.block_signals).not.toContain("default");
+    }
   });
 
   it("reports invalid entries as config errors", () => {
