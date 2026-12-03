@@ -11,11 +11,11 @@ import {
   buildBlockedResponse,
   buildDnsQuery,
   wireToJson,
-  inspectWireResponse,
   extractQueryNameType,
   buildEdeOption,
   injectEdeToResponse,
 } from "../../src/dns.js";
+import { inspectWireResponse } from "../../src/signals.js";
 
 describe("Blocking mode: null (A query)", () => {
   it("produces NOERROR with A=0.0.0.0", () => {
@@ -73,11 +73,12 @@ describe("Blocking mode: nxdomain", () => {
     expect(json.Answer).toBeUndefined();
   });
 
-  it("is detected as blocked (NXDOMAIN + no authority) by inspectWireResponse", () => {
+  it("is detected as blocked by its EDE 15 (Blocked), not by a missing SOA", () => {
     const query = buildDnsQuery("blocked.example.com", 1);
-    const resp = buildBlockedResponse(query, "nxdomain");
-    const { blocked } = inspectWireResponse(resp);
-    expect(blocked).toBe(true);
+    // The SOA makes it a genuine-looking NXDOMAIN; the EDE is what marks it.
+    expect(inspectWireResponse(buildBlockedResponse(query, "nxdomain")).blocked).toBe(false);
+    const withEde = buildBlockedResponse(query, "nxdomain", { edeText: "Blocked (test)" });
+    expect(inspectWireResponse(withEde)).toMatchObject({ blocked: true, signal: "ede:15" });
   });
 });
 

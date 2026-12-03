@@ -2,12 +2,12 @@
 // Copyright (c) 2020-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
 //
 // test/unit/handler.test.js
-// Unit tests for handler helpers: extractProfileId, buildResponse,
-// computeClientTtl, and hardcoded blocking/DNSSEC behaviour.
+// Unit tests for handler helpers: extractProfileId, buildResponse and
+// hardcoded blocking/DNSSEC behaviour. The client TTL policy is covered in
+// test/unit/client_ttl.test.js and test/integration/client_ttl_policy.test.js.
 
 import { describe, it, expect } from "vitest";
 import { extractProfileId, buildResponse } from "../../src/handler.js";
-import { computeClientTtl } from "../../src/cache.js";
 import {
   buildDnsResponse,
   buildDnsQuery,
@@ -130,9 +130,10 @@ describe("buildResponse", () => {
     expect(ver).toMatch(/^\d+\.\d+\.\d+/);
   });
 
-  it("includes Cache-Control with max-age", () => {
+  it("leaves Cache-Control to egress, where the record TTLs are shaped", () => {
     const resp = buildResponse(fakeJsonResult, "aabbcc", false, true);
-    expect(resp.headers.get("cache-control")).toMatch(/public, max-age=\d+/);
+    expect(resp.headers.get("cache-control")).toBe(null);
+    expect(resp.headers.get("x-client-cache-ttl")).toBe(null);
   });
 
   it("includes Vary: Accept for content negotiation safety", () => {
@@ -152,74 +153,9 @@ describe("buildResponse", () => {
     expect(resp.headers.get("content-type")).toContain("dns-message");
   });
 
-  it("uses blocked TTL config for blocked response (capped by record TTL)", () => {
-    // fakeJsonResult has TTL=300; blocked config is 86400, so min(86400,300)=300
-    const blockedResult = { ...fakeJsonResult, blocked: true };
-    const resp = buildResponse(blockedResult, "aabbcc", true, true);
-    const cc = resp.headers.get("cache-control");
-    const maxAge = parseInt(cc.replace("public, max-age=", ""), 10);
-    // TTL is capped at the DNS record TTL (300), but respects MIN_CACHE_TTL_FLOOR
-    expect(maxAge).toBeGreaterThanOrEqual(60);
-    expect(maxAge).toBeLessThanOrEqual(86400);
-
-    // Verify a result with a very high record TTL uses the blocked config ceiling
-    const highTtlResult = {
-      ...fakeJsonResult,
-      json: { Status: 0, Answer: [{ name: "x.", type: 1, TTL: 999999, data: "0.0.0.0" }] },
-    };
-    const respHigh = buildResponse(highTtlResult, "aabbcc", true, true);
-    const ccHigh = respHigh.headers.get("cache-control");
-    const maxAgeHigh = parseInt(ccHigh.replace("public, max-age=", ""), 10);
-    // Blocked ceiling is CLIENT_BLOCKED_CACHE_TTL_SECONDS = 86400
-    expect(maxAgeHigh).toBeLessThanOrEqual(86400);
-    expect(maxAgeHigh).toBeGreaterThan(1800);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// computeClientTtl
-// ---------------------------------------------------------------------------
-
-describe("computeClientTtl", () => {
-  it("respects MIN_CACHE_TTL_FLOOR for very short DNS TTL", () => {
-    const result = {
-      wire: false,
-      json: { Answer: [{ TTL: 1 }] },
-    };
-    const ttl = computeClientTtl(result, false);
-    expect(ttl).toBeGreaterThanOrEqual(60);
-  });
-
-  it("caps normal TTL at CLIENT_CACHE_TTL_SECONDS", () => {
-    const result = {
-      wire: false,
-      json: { Answer: [{ TTL: 999999 }] },
-    };
-    const ttl = computeClientTtl(result, false);
-    expect(ttl).toBeLessThanOrEqual(1800);
-  });
-
-  it("uses blocked TTL config for blocked result", () => {
-    const result = {
-      wire: false,
-      json: { Status: 0, Answer: [{ TTL: 999999 }] },
-    };
-    const ttl = computeClientTtl(result, true);
-    // Default CLIENT_BLOCKED_CACHE_TTL_SECONDS is 86400
-    expect(ttl).toBeLessThanOrEqual(86400);
-    expect(ttl).toBeGreaterThan(1800);
-  });
-
-  it("falls back to configured TTL when no DNS records", () => {
-    const result = { wire: false, json: null };
-    const ttl = computeClientTtl(result, false);
-    expect(ttl).toBe(1800);
-  });
-
-  it("works for wire results", () => {
-    // A record TTL above the floor is used as-is; one below it is raised.
-    expect(computeClientTtl({ wire: true, raw: buildDnsResponse("example.com.", "1.2.3.4", 900) }, false)).toBe(900);
-    expect(computeClientTtl({ wire: true, raw: buildDnsResponse("example.com.", "1.2.3.4", 60) }, false)).toBe(600);
+  it("keeps the upstream record TTLs in the body", async () => {
+    const resp = buildResponse(fakeJsonResult, "aabbcc", false, true);
+    expect((await resp.json()).Answer[0].TTL).toBe(300);
   });
 });
 
@@ -288,18 +224,6 @@ describe("buildResponse - security headers", () => {
     index: 0, ok: true, blocked: false, wire: false,
     json: { Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }] },
   };
-
-  it("X-Client-Cache-TTL header is a numeric string", () => {
-    const resp = buildResponse(fakeResult, "aabbcc", false, true);
-    const ttl = resp.headers.get("x-client-cache-ttl");
-    expect(ttl).toMatch(/^\d+$/);
-    expect(parseInt(ttl, 10)).toBeGreaterThanOrEqual(60);
-  });
-
-  it("Cache-Control does not include no-store for successful responses", () => {
-    const resp = buildResponse(fakeResult, "aabbcc", false, true);
-    expect(resp.headers.get("cache-control")).not.toContain("no-store");
-  });
 
   it("CORS header is exactly '*' (no wildcards or domain restrictions)", () => {
     const resp = buildResponse(fakeResult, "aabbcc", false, true);

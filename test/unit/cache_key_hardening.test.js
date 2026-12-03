@@ -65,14 +65,13 @@ describe("cache key partitioning - wire query header flags", () => {
     expect(kCd.url).toContain("!o0r1c1");
   });
 
-  it("RD=0 wire POST produces a different cache key than RD=1", () => {
+  it("RD=0 wire POST shares the RD=1 key: the upstream is always asked with RD=1", () => {
+    // upstreamQueryHeader sets RD=1 on every upstream query, so the client's
+    // RD bit cannot change the answer and is not part of the key.
     const std = buildDnsQuery("example.com", 1);
     const noRd = buildDnsQuery("example.com", 1);
     noRd[2] &= ~0x01; // clear RD bit
-    const kStd = buildCacheKey("aabbcc", POST_URL, std);
-    const kNoRd = buildCacheKey("aabbcc", POST_URL, noRd);
-    expect(kNoRd.url).not.toBe(kStd.url);
-    expect(kNoRd.url).toContain("!o0r0c0");
+    expect(buildCacheKey("aabbcc", POST_URL, noRd).url).toBe(buildCacheKey("aabbcc", POST_URL, std).url);
   });
 
   it("non-QUERY opcode produces a different cache key than opcode QUERY", () => {

@@ -22,7 +22,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { handleRequest } from "../../src/handler.js";
 import { makeFakeCache, dispatch } from "../helpers/worker.js";
-import { buildDnsResponse, buildDnsQuery } from "../../src/dns.js";
+import { asWireUpstream, wireReplyResponse, sentQuery } from "../helpers/wire.js";
+import { buildDnsResponse, buildDnsQuery, buildDnsQueryWithDo } from "../../src/dns.js";
 
 // ---------------------------------------------------------------------------
 // Fake infrastructure
@@ -34,7 +35,8 @@ import { buildDnsResponse, buildDnsQuery } from "../../src/dns.js";
 
 // Like dispatch but accepts custom env bindings to override config.
 
-// Builds a fake upstream fetch implementation.
+// Builds a fake upstream fetch implementation. Bodies given as JSON DoH
+// objects are answered as wire replies (see test/helpers/wire.js).
 // upstreams is an array of { contentType, body, status } indexed by call order or url match.
 function makeFetch(responses) {
   let callIndex = 0;
@@ -43,10 +45,12 @@ function makeFetch(responses) {
     callIndex++;
     const status = def.status ?? 200;
     const body = def.body instanceof Uint8Array ? def.body : JSON.stringify(def.body);
-    return new Response(body, {
+    // Upstreams are asked over wire format; a JSON-form answer is sent back as
+    // the wire reply to the query this fetch carried.
+    return asWireUpstream(new Response(body, {
       status,
       headers: { "Content-Type": def.contentType || "application/dns-json" },
-    });
+    }), url, options);
   });
 }
 
@@ -564,10 +568,7 @@ describe("All upstreams fail - RFC 8484 s4.2.1 SERVFAIL response", () => {
   it("returns 200 when one upstream returns HTTP 500 and another returns a valid response", async () => {
     globalThis.fetch = vi.fn()
       .mockResolvedValueOnce(new Response("Internal Server Error", { status: 500 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify(jsonOkBody), {
-        status: 200,
-        headers: { "Content-Type": "application/dns-json" },
-      }));
+      .mockImplementationOnce(async (u, i) => wireReplyResponse(jsonOkBody, sentQuery(u, i)));
     const req = new Request("https://worker.example.com/dns-query?name=example.com&type=A");
     const { response } = await dispatch(req);
     expect(response.status).toBe(200);
@@ -649,9 +650,7 @@ describe("Caching behaviour", () => {
     await dispatch(req1, { cache: fakeCache });
 
     // Reset fetch mock to count second-request calls
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify(jsonOkBody), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    const fetchMock = vi.fn(async (u, i) => wireReplyResponse(jsonOkBody, sentQuery(u, i)));
     globalThis.fetch = fetchMock;
 
     const req2 = new Request("https://worker.example.com/dns-query?name=example.com&type=A");
@@ -791,12 +790,8 @@ describe("SERVFAIL filtering", () => {
     // First upstream returns SERVFAIL, second returns OK
     const servfailJson = { Status: 2 };
     globalThis.fetch = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify(servfailJson), {
-        headers: { "Content-Type": "application/dns-json" },
-      }))
-      .mockResolvedValueOnce(new Response(JSON.stringify(jsonOkBody), {
-        headers: { "Content-Type": "application/dns-json" },
-      }));
+      .mockImplementationOnce(async (u, i) => wireReplyResponse(servfailJson, sentQuery(u, i)))
+      .mockImplementationOnce(async (u, i) => wireReplyResponse(jsonOkBody, sentQuery(u, i)));
 
     const req = new Request("https://worker.example.com/dns-query?name=example.com&type=A");
     const { response } = await dispatch(req);
@@ -1128,7 +1123,7 @@ describe("Blocking mode - EDE in wire POST (always auto-derived)", () => {
       { contentType: "application/dns-message", body: blockedWire },
       { contentType: "application/dns-message", body: blockedWire },
     ]);
-    const query = buildDnsQuery("blocked.example", 1);
+    const query = buildDnsQueryWithDo("blocked.example", 1, 0, false); // EDNS client: EDE needs an OPT (RFC 8914)
     const req = new Request("https://worker.example.com/dns-query", {
       method: "POST",
       headers: { "Content-Type": "application/dns-message" },
@@ -1145,7 +1140,7 @@ describe("Blocking mode - EDE in wire POST (always auto-derived)", () => {
       { contentType: "application/dns-message", body: blockedWire },
       { contentType: "application/dns-message", body: blockedWire },
     ]);
-    const query = buildDnsQuery("blocked.example", 1);
+    const query = buildDnsQueryWithDo("blocked.example", 1, 0, false); // EDNS client: EDE needs an OPT (RFC 8914)
     const req = new Request("https://worker.example.com/dns-query", {
       method: "POST",
       headers: { "Content-Type": "application/dns-message" },
@@ -1166,7 +1161,7 @@ describe("Blocking mode - EDE in wire POST (always auto-derived)", () => {
       { contentType: "application/dns-message", body: blockedWire },
       { contentType: "application/dns-message", body: blockedWire },
     ]);
-    const query = buildDnsQuery("blocked.example", 1);
+    const query = buildDnsQueryWithDo("blocked.example", 1, 0, false); // EDNS client: EDE needs an OPT (RFC 8914)
     const req = new Request("https://worker.example.com/dns-query", {
       method: "POST",
       headers: { "Content-Type": "application/dns-message" },
@@ -1193,7 +1188,7 @@ describe("Blocking mode - EDE in wire POST (always auto-derived)", () => {
         { contentType: "application/dns-message", body: blockedWire },
         { contentType: "application/dns-message", body: blockedWire },
       ]);
-      const query = buildDnsQuery("blocked.example", 1);
+      const query = buildDnsQueryWithDo("blocked.example", 1, 0, false); // EDNS client: EDE needs an OPT (RFC 8914)
       const req = new Request("https://worker.example.com/dns-query", {
         method: "POST",
         headers: { "Content-Type": "application/dns-message" },

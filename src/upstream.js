@@ -3,18 +3,21 @@
 // Copyright (c) 2020-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
 
 import {
-  isBlockedOrNxdomain,
-  isServerFailure,
-  inspectWireResponse,
   wireToJson,
-  stripBase64Padding,
   processEdnsOutgoing,
   processEdnsIncoming,
   hasDnssecData,
   hasDnssecDataJson,
+  sameQuestion,
   base64urlToBytes,
   bytesToBase64url,
+  forwardedJsonEcsSubnet,
+  upstreamQueryHeader,
+  buildJsonWireQuery,
+  jsonQtype,
+  synthesizeDname,
 } from "./dns.js";
+import { inspectWireResponse } from "./signals.js";
 import { jsonQuery } from "./cache.js";
 import { UPSTREAM_TIMEOUT_MS, DEBUG, PRIVACY_COOKIES_MODE } from "./config.js";
 
@@ -55,12 +58,6 @@ function updateServerCookie(upstreamUrl, serverBytes) {
 }
 
 const DNS_HEADER_SIZE = 12;
-
-// A JSON answer spells out every owner name in full and renders RDATA as text,
-// so it runs several times the size of the same answer on the wire (where a
-// repeated name is a 2-byte pointer). Capping JSON bodies at the wire limit
-// would turn a large but legitimate answer into SERVFAIL.
-const JSON_SIZE_FACTOR = 16;
 
 // Reads a response body, refusing anything larger than maxBytes.
 //
@@ -109,11 +106,12 @@ export function buildUpstreamUrl(template, profileId) {
  * @param {string} method - Client HTTP method ("GET" or "POST")
  * @param {URL} url - Parsed client request URL
  * @param {Uint8Array|null} bodyBytes - POST body (ID already zeroed) or null
- * @param {boolean} clientWantsJson - True if client Accept: application/dns-json
+ * @param {boolean} clientWantsJson - True for a JSON client: the wire reply is
+ *   converted to JSON (wireToJson) after it has been checked
  * @param {object} [cfg] - Optional runtime config from getConfig(env); falls back to module defaults
  * @param {Uint8Array|null} [wireGetBytes] - Pre-decoded ?dns= payload for wire GET
  *   requests (avoids re-decoding the base64url parameter per upstream)
- * @returns {Promise<{index: number, ok: boolean, blocked?: boolean, wire?: boolean, raw?: Uint8Array, json?: object}>}
+ * @returns {Promise<{index: number, ok: boolean, blocked?: boolean, signal?: string, nxdomain?: boolean, wire?: boolean, raw?: Uint8Array, json?: object}>}
  */
 export async function queryUpstream(index, upstreamUrl, method, url, bodyBytes, clientWantsJson, cfg, wireGetBytes = null) {
   const timeout = cfg ? cfg.UPSTREAM_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS;
@@ -121,86 +119,58 @@ export async function queryUpstream(index, upstreamUrl, method, url, bodyBytes, 
   const cookiesMode = cfg ? cfg.PRIVACY_COOKIES_MODE : PRIVACY_COOKIES_MODE;
   const declaredMax = Number(cfg && cfg.MAX_DNS_MESSAGE_SIZE);
   const maxMessage = Number.isFinite(declaredMax) && declaredMax > 0 ? declaredMax : 65535;
+  // This upstream's block signals; null (no config) uses the default set.
+  const signals = (cfg && cfg.UPSTREAM_BLOCK_SIGNALS && cfg.UPSTREAM_BLOCK_SIGNALS[index]) || null;
   if (debug) console.log(`[DoH] Upstream[${index}] -> ${upstreamUrl}  method=${method} clientWantsJson=${clientWantsJson}`);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeout);
 
-  // Pre-compute cookie bytes for reoriginate mode (shared across POST/GET-wire paths)
-  const cookieBytes = cookiesMode === "reoriginate" ? getCookieBytes(upstreamUrl) : null;
-
   try {
-    const isWirePost = method === "POST";
-    const isGetWire  = method === "GET" && url.searchParams.has("dns");
-
+    // Every upstream is asked over RFC 8484 wire format, JSON clients
+    // included: the JSON APIs are not standardised (Quad9 has none and answers
+    // HTTP 400, so its blocks were never seen), and a wire query takes the
+    // same header and EDNS privacy policy as a wire client's.
+    let query;
+    if (method === "POST") {
+      query = bodyBytes;
+    } else if (url.searchParams.has("dns")) {
+      query = wireGetBytes || base64urlToBytes(url.searchParams.get("dns") || "");
+    } else {
+      // name, type and cd as jsonQuery reads them -- the reading the cache
+      // key is built from -- never as the client spelled them, so the key and
+      // the query cannot name different domains. The handler has already
+      // answered HTTP 400 to a name or type with no wire form.
+      const q = jsonQuery(url);
+      const ecs = cfg && cfg.PRIVACY_ECS_MODE === "forward"
+        ? forwardedJsonEcsSubnet(url.searchParams.get("edns_client_subnet"))
+        : null;
+      query = buildJsonWireQuery(q.name, jsonQtype(q.type), q.cd, ecs);
+      if (!query) throw new TypeError("JSON query has no wire form");
+    }
+    // The header is the proxy's, not the client's (see upstreamQueryHeader).
+    const header = upstreamQueryHeader(query);
+    // Reoriginate mode sends the proxy's own per-upstream cookie. JSON queries
+    // share the entry of the upstream URL wire queries use.
+    const cookieBytes = cookiesMode === "reoriginate" ? getCookieBytes(upstreamUrl) : null;
+    // Strip/rewrite the client's EDNS options per the privacy modes. A
+    // failure here propagates to the catch below and fails this upstream:
+    // forwarding the client's bytes unprocessed would leak exactly what the
+    // privacy modes promise to remove.
+    const outgoing = cfg ? processEdnsOutgoing(header, cfg, cookieBytes) : header;
     let resp;
-    if (isWirePost) {
-      resp = await fetch(upstreamUrl, {
-        method: "POST",
-        headers: { Accept: "application/dns-message", "Content-Type": "application/dns-message" },
-        body: cfg ? processEdnsOutgoing(bodyBytes, cfg, cookieBytes) : bodyBytes,
-        signal: ac.signal,
-      });
-    } else if (isGetWire) {
+    if (method === "GET" && url.searchParams.has("dns")) {
       const target = new URL(upstreamUrl);
-      // Decode the base64url DNS query, apply EDNS processing (strip/modify OPT),
-      // then re-encode before forwarding. Falls back to the original value on parse error.
-      let dnsParam = stripBase64Padding(url.searchParams.get("dns") || "");
-      if (cfg) {
-        try {
-          let decoded = wireGetBytes;
-          if (decoded) {
-            // RFC 8484 SS.4.1: forward with a zeroed DNS ID. The handler already
-            // zeroes it; copy before writing in case a caller passed live bytes.
-            if (decoded.length >= 2 && (decoded[0] !== 0 || decoded[1] !== 0)) {
-              decoded = decoded.slice();
-              decoded[0] = 0; decoded[1] = 0;
-            }
-          } else {
-            decoded = base64urlToBytes(dnsParam);
-            // RFC 8484 SS.4.1: zero the DNS ID before upstream forwarding (same as POST path)
-            if (decoded.length >= 2) { decoded[0] = 0; decoded[1] = 0; }
-          }
-          dnsParam = bytesToBase64url(processEdnsOutgoing(decoded, cfg, cookieBytes));
-        } catch {}
-      }
-      target.searchParams.set("dns", dnsParam);
+      target.searchParams.set("dns", bytesToBase64url(outgoing));
       resp = await fetch(target.href, {
         method: "GET",
         headers: { Accept: "application/dns-message" },
         signal: ac.signal,
       });
     } else {
-      // JSON GET mode
-      const target = new URL(upstreamUrl);
-      // Only an allowlist reaches the upstream: forwarding arbitrary client
-      // params (e.g. edns_client_subnet) would leak client identity to it.
-      // name, type and cd are sent as jsonQuery interprets them -- the reading
-      // buildCacheKey keys on -- never as the client spelled them. Forwarding
-      // raw values let the two diverge: "?name=a&name=b" queried b and cached
-      // the answer under a, and a Unicode name the upstream folded differently
-      // could bind one domain's answer to another's key.
-      const q = jsonQuery(url);
-      target.searchParams.set("name", q.name);
-      target.searchParams.set("type", q.type);
-      if (q.cd) target.searchParams.set("cd", "1");
-      const ct = url.searchParams.get("ct");
-      if (ct !== null) target.searchParams.set("ct", ct);
-      // ECS forward mode: also pass edns_client_subnet if present in client request
-      if (cfg && cfg.PRIVACY_ECS_MODE === "forward") {
-        const ecs = url.searchParams.get("edns_client_subnet");
-        if (ecs !== null) target.searchParams.set("edns_client_subnet", ecs);
-      }
-      // ECS substitute mode: inject the configured subnet as edns_client_subnet
-      if (cfg && cfg.PRIVACY_ECS_MODE === "substitute" && cfg.PRIVACY_ECS_SUBNET) {
-        target.searchParams.set("edns_client_subnet", cfg.PRIVACY_ECS_SUBNET);
-      }
-      // RFC 4035 Section 3.2.1: always request DNSSEC records from upstream so the
-      // cache is always populated with signatures regardless of the client DO bit.
-      // The handler strips DNSSEC RRs from responses sent to non-DO clients.
-      target.searchParams.set("do", "1");
-      resp = await fetch(target.href, {
-        method: "GET",
-        headers: { Accept: "application/dns-json" },
+      resp = await fetch(upstreamUrl, {
+        method: "POST",
+        headers: { Accept: "application/dns-message", "Content-Type": "application/dns-message" },
+        body: outgoing,
         signal: ac.signal,
       });
     }
@@ -214,47 +184,54 @@ export async function queryUpstream(index, upstreamUrl, method, url, bodyBytes, 
     const ct = (resp.headers.get("content-type") || "").toLowerCase();
     if (debug) console.log(`[DoH] Upstream[${index}] HTTP ${resp.status}  ct="${ct}"`);
 
-    if (ct.includes("dns-message")) {
-      // The timeout must stay armed across the body read: headers can arrive
-      // promptly and the body then stall forever, which would hang the fan-out.
-      const rawFull = await readCapped(resp, maxMessage);
+    // Only a wire reply answers a wire query; serving or caching anything else
+    // would hand the client a response in a format it never asked for.
+    if (!ct.includes("dns-message")) {
       clearTimeout(timer);
-      // A 200 with a body too short to be a DNS message is not a usable answer;
-      // without this it scores as ok and can win pickBestResult and be cached.
-      if (rawFull.length < DNS_HEADER_SIZE) {
-        if (debug) console.log(`[DoH] Upstream[${index}] response too short (${rawFull.length}B)`);
-        return { index, ok: false };
-      }
-      rawFull[0] = 0; rawFull[1] = 0; // Zero DNS ID (RFC 8484 SS.4.1)
-      // Strip/filter EDNS OPT from upstream response: removes server cookies, upstream
-      // NSID data, and other upstream-specific options before caching or returning.
-      const raw = cfg
-        ? processEdnsIncoming(rawFull, cfg, (serverCookieBytes) => {
-            if (cookiesMode === "reoriginate") updateServerCookie(upstreamUrl, serverCookieBytes);
-          })
-        : rawFull;
-
-      const { blocked, servfail } = inspectWireResponse(raw);
-      if (debug) {
-        const f = raw.length >= 4 ? (raw[2] << 8) | raw[3] : 0;
-        const nscount = raw.length >= 10 ? (raw[8] << 8) | raw[9] : 0;
-        console.log(`[DoH] Upstream[${index}] wire: len=${raw.length} rcode=${f & 0xf} AA=${!!(f & 0x0400)} nscount=${nscount} blocked=${blocked} servfail=${servfail}`);
-      }
-      if (servfail) return { index, ok: false };
-
-      if (clientWantsJson) {
-        const json = wireToJson(raw);
-        if (!json) return { index, ok: false };
-        return { index, ok: true, blocked, wire: false, json, hasDnssec: hasDnssecDataJson(json) };
-      }
-      return { index, ok: true, blocked, wire: true, raw, hasDnssec: hasDnssecData(raw) };
+      if (resp.body) resp.body.cancel().catch(() => {});
+      if (debug) console.log(`[DoH] Upstream[${index}] non-wire response to a wire query`);
+      return { index, ok: false };
     }
 
-    const json = JSON.parse(new TextDecoder().decode(await readCapped(resp, maxMessage * JSON_SIZE_FACTOR)));
+    // The timeout must stay armed across the body read: headers can arrive
+    // promptly and the body then stall forever, which would hang the fan-out.
+    const rawFull = await readCapped(resp, maxMessage);
     clearTimeout(timer);
-    if (debug) console.log(`[DoH] Upstream[${index}] json: Status=${json.Status} hasAnswer=${Array.isArray(json.Answer)} hasAuthority=${Array.isArray(json.Authority)} authorityLen=${Array.isArray(json.Authority) ? json.Authority.length : 0}`);
-    if (isServerFailure(json)) return { index, ok: false };
-    return { index, ok: true, blocked: isBlockedOrNxdomain(json), wire: false, json, hasDnssec: hasDnssecDataJson(json) };
+    // A 200 with a body too short to be a DNS message is not a usable answer;
+    // without this it scores as ok and can win pickBestResult and be cached.
+    if (rawFull.length < DNS_HEADER_SIZE) {
+      if (debug) console.log(`[DoH] Upstream[${index}] response too short (${rawFull.length}B)`);
+      return { index, ok: false };
+    }
+    rawFull[0] = 0; rawFull[1] = 0; // Zero DNS ID (RFC 8484 SS.4.1)
+    // Strip/filter EDNS OPT from upstream response: removes server cookies, upstream
+    // NSID data, and other upstream-specific options before caching or returning.
+    // Runs before the failure checks so a BADCOOKIE reply still teaches the
+    // server cookie to retry with (RFC 7873 Section 5.3).
+    const filtered = cfg
+      ? processEdnsIncoming(rawFull, cfg, (serverCookieBytes) => {
+          if (cookiesMode === "reoriginate") updateServerCookie(upstreamUrl, serverCookieBytes);
+        })
+      : rawFull;
+    const verdict = inspectWireResponse(filtered, signals);
+    // A reply must answer the question that was sent (RFC 5452 Section 9.1).
+    const matches = sameQuestion(query, filtered);
+    if (debug) {
+      const f = (filtered[2] << 8) | filtered[3];
+      const nscount = (filtered[8] << 8) | filtered[9];
+      console.log(`[DoH] Upstream[${index}] wire: len=${filtered.length} rcode=${f & 0xf} AA=${!!(f & 0x0400)} nscount=${nscount} blocked=${verdict.blocked} signal=${verdict.signal} servfail=${verdict.servfail} questionMatch=${matches}`);
+    }
+    if (!matches || verdict.servfail) return { index, ok: false };
+    const { blocked, signal, nxdomain } = verdict;
+    // RFC 6672: the CNAME a DNAME implies, for clients that do not know DNAME.
+    const raw = synthesizeDname(filtered);
+
+    if (clientWantsJson) {
+      const json = wireToJson(raw);
+      if (!json) return { index, ok: false };
+      return { index, ok: true, blocked, signal, nxdomain, wire: false, json, hasDnssec: hasDnssecDataJson(json) };
+    }
+    return { index, ok: true, blocked, signal, nxdomain, wire: true, raw, hasDnssec: hasDnssecData(raw) };
 
   } catch (e) {
     clearTimeout(timer);

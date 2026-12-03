@@ -5,7 +5,7 @@
 // Integration tests for error response handling: CORS headers, error format,
 // status codes, and security properties across all error paths.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { handleRequest } from "../../src/handler.js";
 import { buildDnsQuery } from "../../src/dns.js";
 
@@ -113,6 +113,19 @@ describe("CORS preflight responses", () => {
 // ---------------------------------------------------------------------------
 
 describe("All upstreams failed - RFC 8484 s4.2.1 SERVFAIL response", () => {
+  // The upstream fails the way an unreachable one does: fetch rejects. A
+  // real connection to a closed port is not used, because workerd logs every
+  // refused connection as an uncaught exception even though queryUpstream
+  // catches the rejection, which left the run with stray error lines.
+  const realFetch = globalThis.fetch;
+  beforeEach(() => {
+    globalThis.fetch = vi.fn(async () => { throw new TypeError("Network connection lost."); });
+  });
+  afterEach(() => {
+    expect(globalThis.fetch).toHaveBeenCalled();
+    globalThis.fetch = realFetch;
+  });
+
   it("returns HTTP 200 with SERVFAIL DNS body and CORS when all upstreams fail", async () => {
     const env = {
       UPSTREAM_SERVERS: JSON.stringify(["https://localhost:1/dns-query"]),

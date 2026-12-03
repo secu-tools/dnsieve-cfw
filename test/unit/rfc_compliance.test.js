@@ -5,17 +5,17 @@
 // Unit tests for RFC compliance requirements.
 //
 // Covers:
-//   - buildServfailResponse and buildBlockedResponse MUST mirror the RD bit,
+//   - buildErrorResponse (SERVFAIL) and buildBlockedResponse MUST mirror the RD bit,
 //     OPCODE, and CD bit from the original query (RFC 1035 S.4.1.1,
 //     RFC 4035 S.3.1.6).
 //   - clearDoBitInResponse MUST clear the DO bit for non-DO clients
 //     (RFC 6891 S.6.1.4 / RFC 3225).
-//   - getConfig MUST fall back to defaults when UPSTREAM_SERVERS is a
-//     non-array JSON value (null, object, number, string).
+//   - getConfig MUST NOT throw when UPSTREAM_SERVERS is not a JSON array
+//     (null, object, number, string, malformed); it reports a config error.
 
 import { describe, it, expect } from "vitest";
 import {
-  buildServfailResponse,
+  buildErrorResponse,
   buildBlockedResponse,
   buildDnsQuery,
   clearDoBitInResponse,
@@ -29,12 +29,12 @@ import { getConfig, UPSTREAM_SERVERS } from "../../src/config.js";
 // RFC 1035 S.4.1.1 - RD bit must be mirrored in synthetic responses
 // ---------------------------------------------------------------------------
 
-describe("RFC 1035 S.4.1.1 - RD bit in buildServfailResponse", () => {
+describe("RFC 1035 S.4.1.1 - RD bit in buildErrorResponse (SERVFAIL)", () => {
   it("mirrors RD=1 from query into SERVFAIL response", () => {
     // buildDnsQuery sets RD=1 (byte 2 bit 0)
     const query = buildDnsQuery("example.com", 1);
     expect(query[2] & 0x01).toBe(1); // RD=1 in query
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect(sfail[2] & 0x01).toBe(1); // RD must be mirrored
   });
 
@@ -42,25 +42,25 @@ describe("RFC 1035 S.4.1.1 - RD bit in buildServfailResponse", () => {
     const query = buildDnsQuery("example.com", 1);
     query[2] = query[2] & ~0x01; // clear RD bit
     expect(query[2] & 0x01).toBe(0);
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect(sfail[2] & 0x01).toBe(0); // RD must be 0
   });
 
   it("SERVFAIL response always has QR=1 and RA=1", () => {
     const query = buildDnsQuery("example.com", 1);
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect(sfail[2] & 0x80).toBe(0x80); // QR=1
     expect(sfail[3] & 0x80).toBe(0x80); // RA=1
   });
 
   it("SERVFAIL RCODE is 2", () => {
     const query = buildDnsQuery("example.com", 1);
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect(sfail[3] & 0x0f).toBe(2);
   });
 
   it("minimal fallback header has QR=1 and RCODE=2 when queryBytes is null", () => {
-    const sfail = buildServfailResponse(null);
+    const sfail = buildErrorResponse(null, 2);
     expect(sfail.length).toBe(12);
     expect(sfail[2] & 0x80).toBe(0x80); // QR=1
     expect(sfail[3] & 0x0f).toBe(2);    // SERVFAIL
@@ -110,11 +110,11 @@ describe("RFC 1035 S.4.1.1 - RD bit in buildBlockedResponse", () => {
 // RFC 1035 S.4.1.1 - OPCODE mirroring in synthetic responses
 // ---------------------------------------------------------------------------
 
-describe("RFC 1035 S.4.1.1 - OPCODE mirroring in buildServfailResponse", () => {
+describe("RFC 1035 S.4.1.1 - OPCODE mirroring in buildErrorResponse (SERVFAIL)", () => {
   it("OPCODE=0 (standard query) is preserved in SERVFAIL response", () => {
     const query = buildDnsQuery("example.com", 1);
     expect((query[2] >> 3) & 0x0f).toBe(0); // OPCODE=0
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect((sfail[2] >> 3) & 0x0f).toBe(0);
   });
 
@@ -123,14 +123,14 @@ describe("RFC 1035 S.4.1.1 - OPCODE mirroring in buildServfailResponse", () => {
     // Inject OPCODE=4 into byte 2 (bits 6-3)
     query[2] = (query[2] & 0x87) | (4 << 3);
     expect((query[2] >> 3) & 0x0f).toBe(4);
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect((sfail[2] >> 3) & 0x0f).toBe(4);
   });
 
   it("OPCODE mirroring does not disturb RD or QR bits", () => {
     const query = buildDnsQuery("example.com", 1);
     query[2] = (query[2] & 0x87) | (2 << 3); // OPCODE=2
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect(sfail[2] & 0x80).toBe(0x80); // QR=1
     expect(sfail[2] & 0x01).toBe(query[2] & 0x01); // RD preserved
     expect((sfail[2] >> 3) & 0x0f).toBe(2); // OPCODE=2
@@ -166,25 +166,25 @@ describe("RFC 1035 S.4.1.1 - OPCODE mirroring in buildBlockedResponse", () => {
 // RFC 4035 S.3.1.6 - CD bit mirroring in synthetic responses
 // ---------------------------------------------------------------------------
 
-describe("RFC 4035 S.3.1.6 - CD bit mirroring in buildServfailResponse", () => {
+describe("RFC 4035 S.3.1.6 - CD bit mirroring in buildErrorResponse (SERVFAIL)", () => {
   it("CD=0 in query produces CD=0 in SERVFAIL response", () => {
     const query = buildDnsQuery("example.com", 1);
     query[3] = query[3] & ~0x10; // clear CD bit
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect(sfail[3] & 0x10).toBe(0);
   });
 
   it("CD=1 in query produces CD=1 in SERVFAIL response", () => {
     const query = buildDnsQuery("example.com", 1);
     query[3] = query[3] | 0x10; // set CD bit
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect(sfail[3] & 0x10).toBe(0x10);
   });
 
   it("SERVFAIL rcode is still 2 and RA=1 when CD=1", () => {
     const query = buildDnsQuery("example.com", 1);
     query[3] = query[3] | 0x10;
-    const sfail = buildServfailResponse(query);
+    const sfail = buildErrorResponse(query, 2);
     expect(sfail[3] & 0x0f).toBe(2);   // SERVFAIL
     expect(sfail[3] & 0x80).toBe(0x80); // RA=1
     expect(sfail[3] & 0x60).toBe(0);    // Z bits remain 0
@@ -291,48 +291,27 @@ describe("RFC 6891 S.6.1.4 - clearDoBitInResponse", () => {
 // getConfig UPSTREAM_SERVERS validation
 // ---------------------------------------------------------------------------
 
-describe("getConfig UPSTREAM_SERVERS: non-array JSON falls back to defaults", () => {
-  it("null JSON value falls back gracefully (no crash)", () => {
-    expect(() => getConfig({ UPSTREAM_SERVERS: "null" })).not.toThrow();
-    const cfg = getConfig({ UPSTREAM_SERVERS: "null" });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
-    expect(cfg.UPSTREAM_COUNT).toBe(UPSTREAM_SERVERS.length);
-  });
+describe("getConfig UPSTREAM_SERVERS: values that are not a JSON array are config errors", () => {
+  const isRejected = (value) => {
+    expect(() => getConfig({ UPSTREAM_SERVERS: value })).not.toThrow();
+    const cfg = getConfig({ UPSTREAM_SERVERS: value });
+    expect(cfg.UPSTREAM_SERVERS).toEqual([]);
+    expect(cfg.UPSTREAM_COUNT).toBe(0);
+    expect(cfg.CONFIG_ERRORS.length).toBeGreaterThan(0);
+  };
 
-  it("JSON object value falls back to defaults", () => {
-    const cfg = getConfig({ UPSTREAM_SERVERS: '{"url":"https://dns.example.com"}' });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
-    expect(cfg.UPSTREAM_COUNT).toBe(UPSTREAM_SERVERS.length);
-  });
-
-  it("JSON number value falls back to defaults", () => {
-    const cfg = getConfig({ UPSTREAM_SERVERS: "42" });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
-    expect(cfg.UPSTREAM_COUNT).toBe(UPSTREAM_SERVERS.length);
-  });
-
-  it("JSON boolean value falls back to defaults", () => {
-    const cfg = getConfig({ UPSTREAM_SERVERS: "true" });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
-    expect(cfg.UPSTREAM_COUNT).toBe(UPSTREAM_SERVERS.length);
-  });
+  it("null JSON value is rejected without a crash", () => isRejected("null"));
+  it("JSON object value is rejected", () => isRejected('{"url":"https://dns.example.com"}'));
+  it("JSON number value is rejected", () => isRejected("42"));
+  it("JSON boolean value is rejected", () => isRejected("true"));
+  it("empty JSON array is rejected", () => isRejected("[]"));
+  it("invalid JSON is rejected", () => isRejected("not-json"));
 
   it("valid JSON array is accepted", () => {
     const urls = ["https://dns.example.com/dns-query"];
     const cfg = getConfig({ UPSTREAM_SERVERS: JSON.stringify(urls) });
     expect(cfg.UPSTREAM_SERVERS).toEqual(urls);
     expect(cfg.UPSTREAM_COUNT).toBe(1);
-  });
-
-  it("empty JSON array is accepted", () => {
-    const cfg = getConfig({ UPSTREAM_SERVERS: "[]" });
-    expect(cfg.UPSTREAM_SERVERS).toEqual([]);
-    expect(cfg.UPSTREAM_COUNT).toBe(0);
-  });
-
-  it("invalid JSON falls back to defaults", () => {
-    const cfg = getConfig({ UPSTREAM_SERVERS: "not-json" });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
-    expect(cfg.UPSTREAM_COUNT).toBe(UPSTREAM_SERVERS.length);
+    expect(cfg.CONFIG_ERRORS).toEqual([]);
   });
 });

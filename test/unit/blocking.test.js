@@ -13,9 +13,9 @@ import {
   buildDnsResponse,
   wireToJson,
   extractQueryNameType,
-  inspectWireResponse,
   DNS_TYPE_TO_NUMBER,
 } from "../../src/dns.js";
+import { inspectWireResponse } from "../../src/signals.js";
 
 // ---------------------------------------------------------------------------
 // buildEdeOption
@@ -88,7 +88,7 @@ describe("buildBlockedResponse - null mode", () => {
     expect(json.Answer).toHaveLength(1);
     expect(json.Answer[0].type).toBe(1);
     expect(json.Answer[0].data).toBe("0.0.0.0");
-    expect(json.Answer[0].TTL).toBe(0);
+    expect(json.Answer[0].TTL).toBe(86400);
   });
 
   it("builds AAAA=:: for AAAA query", () => {
@@ -138,10 +138,14 @@ describe("buildBlockedResponse - nxdomain mode", () => {
     expect(json.Answer).toBeUndefined();
   });
 
-  it("has no authority section (NSCOUNT=0)", () => {
+  it("carries one synthesized SOA in the authority section (RFC 2308)", () => {
     const query = buildDnsQuery("example.com", 1, 0);
     const resp = buildBlockedResponse(query, "nxdomain");
-    expect((resp[8] << 8) | resp[9]).toBe(0); // NSCOUNT
+    expect((resp[8] << 8) | resp[9]).toBe(1); // NSCOUNT
+    const json = wireToJson(resp);
+    expect(json.Authority).toHaveLength(1);
+    expect(json.Authority[0].type).toBe(6);
+    expect(json.Authority[0].name).toBe("example.com.");
   });
 });
 

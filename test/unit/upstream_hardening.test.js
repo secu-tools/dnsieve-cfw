@@ -9,6 +9,7 @@ import { makeFakeCache, dispatch } from "../helpers/worker.js";
 import { buildDnsQuery, buildDnsResponse } from "../../src/dns.js";
 import { queryUpstream, COOKIE_STORE } from "../../src/upstream.js";
 import { getConfig } from "../../src/config.js";
+import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
 
 const TWO_UPSTREAMS = JSON.stringify([
   "https://u1.example.com/dns-query",
@@ -132,19 +133,19 @@ describe("upstream bodies are bounded while they are read", () => {
     expect(sent).toBeLessThan(1_000_000);
   });
 
-  it("a JSON answer larger than the wire limit is still accepted", async () => {
+  it("a JSON client's answer is read as wire, so its JSON size is not capped", async () => {
     // JSON spells out every owner name, so it outgrows the same answer on the
-    // wire; capping it at MAX_DNS_MESSAGE_SIZE turned it into SERVFAIL.
+    // wire. The upstream reply is wire-format and capped at the wire limit;
+    // the JSON a client gets from it may be several times larger.
     const Answer = [];
     for (let i = 0; i < 1500; i++) Answer.push({ name: "big.example.", type: 1, TTL: 300, data: `10.0.${i >> 8}.${i & 255}` });
-    const body = JSON.stringify({ Status: 0, Question: [{ name: "big.example.", type: 1 }], Answer });
-    expect(body.length).toBeGreaterThan(65535);
-    globalThis.fetch = vi.fn(async () => new Response(body, { headers: { "Content-Type": "application/dns-json" } }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({ Status: 0, Answer }, sentQuery(u, i)));
 
     const res = await queryUpstream(0, "https://u1.example.com/dns-query", "GET",
       new URL("https://w.example.com/dns-query?name=big.example&type=A"), null, true, getConfig({}));
     expect(res.ok).toBe(true);
     expect(res.json.Answer.length).toBe(1500);
+    expect(JSON.stringify(res.json).length).toBeGreaterThan(65535);
   });
 });
 

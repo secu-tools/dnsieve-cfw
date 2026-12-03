@@ -19,9 +19,6 @@ import {
   normalizeType,
   toASCII,
   stripBase64Padding,
-  isBlockedOrNxdomain,
-  isServerFailure,
-  inspectWireResponse,
   wireToJson,
   extractMinTtl,
   extractMinTtlWire,
@@ -44,6 +41,16 @@ import {
   DNS_TYPE_TO_NUMBER,
   DNS_NUMBER_TO_TYPE,
 } from "../../src/dns.js";
+import { inspectWireResponse } from "../../src/signals.js";
+import { wireReply } from "../helpers/wire.js";
+
+// The JSON reply verdicts, under the default block signals.
+// Classifies the wire reply that a JSON-form answer describes (see
+// test/helpers/wire.js); upstream replies are always wire format.
+const inspectAnswer = (json, signals = null) =>
+  inspectWireResponse(wireReply(json, buildDnsQueryWithDo("example.com", 1, 0, true)), signals);
+const jsonServfail = (json) => inspectAnswer(json).servfail;
+const jsonBlocked = (json) => inspectAnswer(json).blocked;
 
 // ---------------------------------------------------------------------------
 // HEX_TABLE
@@ -203,32 +210,32 @@ describe("stripBase64Padding", () => {
 describe("isBlockedOrNxdomain", () => {
   it("returns false for normal A response", () => {
     const json = { Status: 0, Answer: [{ type: 1, data: "1.2.3.4", TTL: 300 }] };
-    expect(isBlockedOrNxdomain(json)).toBe(false);
+    expect(jsonBlocked(json)).toBe(false);
   });
 
   it("returns true for 0.0.0.0 A record", () => {
     const json = { Status: 0, Answer: [{ type: 1, data: "0.0.0.0", TTL: 300 }] };
-    expect(isBlockedOrNxdomain(json)).toBe(true);
+    expect(jsonBlocked(json)).toBe(true);
   });
 
   it("returns true for :: AAAA record", () => {
     const json = { Status: 0, Answer: [{ type: 28, data: "::", TTL: 300 }] };
-    expect(isBlockedOrNxdomain(json)).toBe(true);
+    expect(jsonBlocked(json)).toBe(true);
   });
 
   it("returns true for ::0 AAAA record", () => {
     const json = { Status: 0, Answer: [{ type: 28, data: "::0", TTL: 300 }] };
-    expect(isBlockedOrNxdomain(json)).toBe(true);
+    expect(jsonBlocked(json)).toBe(true);
   });
 
   it("returns true for NXDOMAIN without Authority", () => {
     const json = { Status: 3 };
-    expect(isBlockedOrNxdomain(json)).toBe(true);
+    expect(jsonBlocked(json)).toBe(true);
   });
 
   it("returns true for NXDOMAIN with empty Authority array", () => {
     const json = { Status: 3, Authority: [] };
-    expect(isBlockedOrNxdomain(json)).toBe(true);
+    expect(jsonBlocked(json)).toBe(true);
   });
 
   it("returns false for NXDOMAIN with SOA in Authority (genuine NXDOMAIN)", () => {
@@ -236,12 +243,12 @@ describe("isBlockedOrNxdomain", () => {
       Status: 3,
       Authority: [{ type: 6, name: "example.com.", TTL: 900 }],
     };
-    expect(isBlockedOrNxdomain(json)).toBe(false);
+    expect(jsonBlocked(json)).toBe(false);
   });
 
   it("returns false for SERVFAIL", () => {
     const json = { Status: 2 };
-    expect(isBlockedOrNxdomain(json)).toBe(false);
+    expect(jsonBlocked(json)).toBe(false);
   });
 });
 
@@ -251,19 +258,20 @@ describe("isBlockedOrNxdomain", () => {
 
 describe("isServerFailure", () => {
   it("returns true for Status 2", () => {
-    expect(isServerFailure({ Status: 2 })).toBe(true);
+    expect(jsonServfail({ Status: 2 })).toBe(true);
   });
 
   it("returns false for Status 0", () => {
-    expect(isServerFailure({ Status: 0 })).toBe(false);
+    expect(jsonServfail({ Status: 0 })).toBe(false);
   });
 
   it("returns false for Status 3 (NXDOMAIN is not SERVFAIL)", () => {
-    expect(isServerFailure({ Status: 3 })).toBe(false);
+    expect(jsonServfail({ Status: 3 })).toBe(false);
   });
 
-  it("returns true for Status 5 (REFUSED upstream)", () => {
-    expect(isServerFailure({ Status: 5 })).toBe(true);
+  it("counts Status 5 (REFUSED) as a block under the default signals, not a failure", () => {
+    expect(jsonServfail({ Status: 5 })).toBe(false);
+    expect(jsonBlocked({ Status: 5 })).toBe(true);
   });
 });
 
@@ -272,40 +280,40 @@ describe("isServerFailure", () => {
 // ---------------------------------------------------------------------------
 
 describe("inspectWireResponse", () => {
-  it("returns not-blocked, not-servfail for buffer shorter than 4 bytes", () => {
-    expect(inspectWireResponse(new Uint8Array([0x00, 0x00]))).toEqual({ blocked: false, servfail: false });
+  it("treats a buffer shorter than a DNS header as a failed upstream", () => {
+    expect(inspectWireResponse(new Uint8Array([0x00, 0x00]))).toMatchObject({ blocked: false, servfail: true });
   });
 
   it("detects SERVFAIL (rcode=2)", () => {
     const buf = new Uint8Array(12);
     buf[3] = 0x02; // rcode = 2
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: true });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: true });
   });
 
   it("detects REFUSED (rcode=5) as failed upstream", () => {
     const buf = new Uint8Array(12);
     buf[3] = 0x05; // rcode = 5
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: true });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: true });
   });
 
   it("detects NXDOMAIN-block when NSCOUNT = 0 (rcode=3)", () => {
     const buf = buildDnsResponse("blocked.example.", "0.0.0.0", 300, 3, 0);
-    expect(inspectWireResponse(buf)).toEqual({ blocked: true, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: true, servfail: false });
   });
 
   it("does NOT detect block for genuine NXDOMAIN with NSCOUNT >= 1 (rcode=3)", () => {
     const buf = buildDnsResponse("missing.example.", "0.0.0.0", 300, 3, 1);
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: false });
   });
 
   it("detects block for 0.0.0.0 A reply (rcode=0)", () => {
     const buf = buildDnsResponse("blocked.example.", "0.0.0.0", 300, 0, 0);
-    expect(inspectWireResponse(buf)).toEqual({ blocked: true, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: true, servfail: false });
   });
 
   it("does NOT flag normal A record as blocked", () => {
     const buf = buildDnsResponse("example.com.", "93.184.216.34", 300, 0, 0);
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: false });
   });
 
   it("detects blocked AAAA all-zero (::) answer", () => {
@@ -322,7 +330,7 @@ describe("inspectWireResponse", () => {
     buf[off++] = 0x00; buf[off++] = 0x10; // RDLENGTH 16
     // Remaining 16 bytes are already zero
 
-    expect(inspectWireResponse(buf)).toEqual({ blocked: true, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: true, servfail: false });
   });
 
   it("does NOT flag non-zero AAAA answer as blocked", () => {
@@ -338,14 +346,14 @@ describe("inspectWireResponse", () => {
     buf[off++] = 0x00; buf[off++] = 0x10;
     buf[off + 15] = 0x01; // ::1
 
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: false });
   });
 
   it("returns not-blocked for empty response with NOERROR", () => {
     // NOERROR with ANCOUNT=0
     const buf = new Uint8Array(12);
     buf[2] = 0x81; buf[3] = 0x80;
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: false });
   });
 });
 
@@ -756,9 +764,9 @@ describe("wireToJson - additional coverage", () => {
     const json = wireToJson(buf);
     expect(json).not.toBeNull();
     expect(json.Status).toBe(3);
-    // Our buildDnsResponse uses nscount=1 in header but does not write authority RR bytes,
-    // so Authority may be empty array or undefined.
     expect(json.Answer).toBeUndefined();
+    expect(json.Authority).toHaveLength(1);
+    expect(json.Authority[0].type).toBe(6);
   });
 
   it("sets AD, CD, TC boolean flags from wire message", () => {
@@ -840,26 +848,27 @@ describe("normalizeType - additional types", () => {
 // ---------------------------------------------------------------------------
 
 describe("inspectWireResponse - additional edge cases", () => {
-  it("handles exactly 4-byte buffer (minimum for flag parsing)", () => {
+  it("treats a 4-byte buffer (flags but no counts) as a failed upstream", () => {
     const buf = new Uint8Array([0, 0, 0x81, 0x80]); // NOERROR
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: true });
   });
 
-  it("handles rcode=1 (FORMERR) as not-blocked not-servfail", () => {
+  it("treats rcode=1 (FORMERR) as a failed upstream", () => {
     const buf = new Uint8Array(12);
-    buf[3] = 0x01; // FORMERR
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: false });
+    buf[2] = 0x81; // QR=1, RD=1
+    buf[3] = 0x81; // RA=1, FORMERR
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: true });
   });
 
   it("handles rcode=5 (REFUSED) as failed upstream (servfail=true)", () => {
     const buf = new Uint8Array(12);
     buf[3] = 0x05; // REFUSED
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: true });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: true });
   });
 
   it("NXDOMAIN with large nscount is not a block", () => {
     const buf = buildDnsResponse("real-nxdomain.example.", "0.0.0.0", 300, 3, 5);
-    expect(inspectWireResponse(buf)).toEqual({ blocked: false, servfail: false });
+    expect(inspectWireResponse(buf)).toMatchObject({ blocked: false, servfail: false });
   });
 });
 
@@ -1063,12 +1072,12 @@ describe("processEdnsOutgoing - ECS", () => {
     expect(containsBytes(out, [0x00, 0x08])).toBe(false); // ECS option code absent
   });
 
-  it("forward: passes ECS option through unchanged", () => {
+  it("forward: does not pass on a documentation-range ECS (203.0.113.0/24)", () => {
     const base = buildDnsQuery("example.com", 1);
     const buf  = addOptRecord(base, { ecs: true });
     const out  = processEdnsOutgoing(buf, cfgForward, null);
     expect(arcount(out)).toBe(1);
-    expect(containsBytes(out, [0x00, 0x08])).toBe(true); // ECS option code present
+    expect(containsBytes(out, [0x00, 0x08])).toBe(false); // ECS option code absent
   });
 
   it("forward: adds DO=1 OPT even when original query has no OPT and no ECS to forward", () => {

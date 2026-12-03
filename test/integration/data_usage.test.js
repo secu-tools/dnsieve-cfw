@@ -143,7 +143,7 @@ describe("cached answers decay as they age", () => {
   it("subtracts the entry age from the served TTL", async () => {
     globalThis.fetch = wireUpstreams(buildDnsResponse("aged.example.com", "1.2.3.4", 1800));
     const cache = makeFakeCache();
-    const env = { UPSTREAM_SERVERS: TWO_UPSTREAMS, MIN_CACHE_TTL_FLOOR: "60", CLIENT_CACHE_TTL_SECONDS: "1800" };
+    const env = { UPSTREAM_SERVERS: TWO_UPSTREAMS, MIN_CACHE_TTL_FLOOR: "60" };
 
     const fresh = await dispatch(wirePost("aged.example.com"), { cache, env });
     const freshTtl = extractMinTtlWire(new Uint8Array(await fresh.response.arrayBuffer()));
@@ -160,7 +160,7 @@ describe("cached answers decay as they age", () => {
   it("never lets a client hold an answer past the configured budget", async () => {
     // For every age, served TTL + age must stay within budget + floor.
     globalThis.fetch = wireUpstreams(buildDnsResponse("aged.example.com", "1.2.3.4", 1800));
-    const env = { UPSTREAM_SERVERS: TWO_UPSTREAMS, MIN_CACHE_TTL_FLOOR: "60", CLIENT_CACHE_TTL_SECONDS: "1800" };
+    const env = { UPSTREAM_SERVERS: TWO_UPSTREAMS, MIN_CACHE_TTL_FLOOR: "60" };
 
     for (const age of [0, 300, 900, 1700, 1799]) {
       const cache = makeFakeCache();
@@ -176,7 +176,7 @@ describe("cached answers decay as they age", () => {
   it("floors an almost-expired entry rather than serving zero", async () => {
     globalThis.fetch = wireUpstreams(buildDnsResponse("aged.example.com", "1.2.3.4", 1800));
     const cache = makeFakeCache();
-    const env = { UPSTREAM_SERVERS: TWO_UPSTREAMS, MIN_CACHE_TTL_FLOOR: "60", CLIENT_CACHE_TTL_SECONDS: "1800" };
+    const env = { UPSTREAM_SERVERS: TWO_UPSTREAMS, MIN_CACHE_TTL_FLOOR: "60" };
 
     await dispatch(wirePost("aged.example.com"), { cache, env });
     await ageCacheEntry(cache, 1795);
@@ -326,7 +326,7 @@ describe("edge-cache bookkeeping never reaches the client", () => {
   it("does not leak the edge lifetime through Cache-Control on a hit", async () => {
     globalThis.fetch = wireUpstreams(buildDnsResponse("priv.example.com", "1.2.3.4", 300));
     const cache = makeFakeCache();
-    const env = { ...BASE_ENV, WORKER_CACHE_TTL_SECONDS: "1800", CLIENT_CACHE_TTL_SECONDS: "300" };
+    const env = { ...BASE_ENV, WORKER_CACHE_TTL_SECONDS: "1800" };
 
     await dispatch(wirePost("priv.example.com"), { cache, env });
     const hit = await dispatch(wirePost("priv.example.com"), { cache, env });

@@ -15,9 +15,9 @@ import {
   GENERAL_PROFILE_ID,
   getConfig,
 } from "./config.js";
-import { bytesToHex, hasNsidRequest, injectNsidToResponse, hasDoBit, stripDnssecFromWire, stripDnssecFromJson, clearDoBitInResponse, DNS_TYPE_TO_NUMBER, extractQueryNameType, buildBlockedResponse, buildServfailResponse, setTtlWire, setTtlJson, base64urlToBytes, hasEcsOption } from "./dns.js";
+import { bytesToHex, hasNsidRequest, injectNsidToResponse, parseOpt, stripDnssecFromWire, stripDnssecFromJson, restampReply, jsonQtype, buildJsonWireQuery, extractQueryNameType, buildBlockedResponse, buildErrorResponse, queryRejection, shapeTtlsWire, shapeTtlsJson, base64urlToBytes, forwardedEcsSubnet, forwardedJsonEcsSubnet, blockedSoaData, padMessage, queryHasPadding, RESPONSE_PADDING_BLOCK } from "./dns.js";
 import { buildUpstreamUrl, queryUpstream } from "./upstream.js";
-import { buildCacheKey, jsonQuery, putCache, computeClientTtl, shouldRenewCache, remainingClientTtl, stripCacheBookkeeping } from "./cache.js";
+import { buildCacheKey, jsonQuery, putCache, cacheLifetime, cacheTimeLeft, shouldRenewCache, stripCacheBookkeeping } from "./cache.js";
 import { VERSION } from "./version.js";
 
 // ---------------------------------------------------------------------------
@@ -43,7 +43,7 @@ function dohWireHeaders(extra) {
   return { "Content-Type": "application/dns-message", "Access-Control-Allow-Origin": "*", "Vary": "Accept", ...extra };
 }
 
-// Errors are never cached and always carry CORS, so they share one shape.
+// HTTP-level errors are never cached and always carry CORS, so they share one shape.
 function errorResponse(status, message, extra) {
   return new Response(message, {
     status,
@@ -51,20 +51,24 @@ function errorResponse(status, message, extra) {
   });
 }
 
+// A locally generated DNS error (SERVFAIL, NOTIMP, ...): HTTP 200 per RFC 8484
+// S4.2.1, and Cache-Control: no-store so it is never cached (RFC 2308).
+// headersFor is dohJsonHeaders or dohWireHeaders.
+function dnsErrorResponse(body, headersFor, profileId) {
+  const extra = { "Cache-Control": "no-store", "X-Profile-Id": profileId, "X-Worker-Version": VERSION };
+  return new Response(body, { status: 200, headers: headersFor(extra) });
+}
+
 // ---------------------------------------------------------------------------
 // Response builder
 // ---------------------------------------------------------------------------
 
-export function buildResponse(result, profileId, isBlocked, allResponded, cfg) {
-  const ttl = computeClientTtl(result, isBlocked, cfg);
-  // X-Client-Cache-TTL is the client's cache budget from the moment this
-  // response was produced. The body keeps the upstream record TTLs: the same
-  // message is also stored in the edge cache and replayed, and a record TTL is
-  // a countdown from now. applyClientEdns stamps the body at egress instead.
+export function buildResponse(result, profileId, isBlocked, allResponded) {
+  // The body keeps the upstream record TTLs: the same message is also stored in
+  // the edge cache and replayed, and a record TTL is a countdown from now.
+  // applyClientEdns shapes the TTLs, and sets Cache-Control, at egress.
   const extra = {
-    "Cache-Control": `public, max-age=${ttl}`,
     "X-Profile-Id": profileId,
-    "X-Client-Cache-TTL": String(ttl),
     "X-Blocked": String(isBlocked),
     "X-Upstream-Index": String(result.index),
     "X-All-Responded": String(allResponded),
@@ -78,52 +82,122 @@ export function buildResponse(result, profileId, isBlocked, allResponded, cfg) {
 }
 
 /**
- * Apply client-specific per-response EDNS patching: DNSSEC stripping for
- * non-DO clients (RFC 4035 Section 3.1.4.1, see stripDnssecFromWire), NSID
- * injection (substitute mode; nsidValue is null when not needed), TTL stamping
- * and DNS transaction ID restore. A single body-read covers all wire operations;
- * each step is a no-op when it has nothing to change.
+ * Fit a response to the client it is sent to. Fresh, cached and blocked
+ * replies alike may have been built from another client's query, so this runs
+ * on every one: DNSSEC stripping for non-DO clients (RFC 4035 Section
+ * 3.1.4.1, see stripDnssecFromWire), the client's own header bits, question
+ * spelling and EDNS (restampReply), NSID injection (substitute mode; nsidValue
+ * is null when not needed), the client TTL policy (see clientTtlPolicy),
+ * response padding for a padded query (RFC 7830) and the DNS transaction ID. A single body-read covers all wire operations; each
+ * step is a no-op when it has nothing to change.
  *
  * @param {Response} response
  * @param {number} dnsId
+ * @param {Uint8Array|null} clientQuery - The client's wire query (null for JSON)
  * @param {string|null} nsidValue
  * @param {boolean} clientWantsDo
  * @param {number} queryQtype
  * @param {object} cfg
  * @returns {Promise<Response>}
  */
-async function applyClientEdns(response, dnsId, nsidValue, clientWantsDo, queryQtype, cfg) {
+async function applyClientEdns(response, dnsId, clientQuery, nsidValue, clientWantsDo, queryQtype, cfg) {
   const ct = response.headers.get("content-type") || "";
-  const ttl = remainingClientTtl(response.headers, cfg);
-  const init = { status: response.status, headers: clientHeaders(response.headers, ttl, cfg.DEBUG) };
+  const policy = clientTtlPolicy(response.headers, clientWantsDo, cfg);
+  const init = { status: response.status, headers: null };
 
   if (ct.includes("dns-message")) {
     let buf = new Uint8Array(await response.arrayBuffer());
-    if (!clientWantsDo) {
-      buf = stripDnssecFromWire(buf, queryQtype);
-      // RFC 6891 S.6.1.4 / RFC 3225: mirror the DO bit from the client query.
-      // Cached copies always carry DO=1; clear it before returning to non-DO clients.
-      buf = clearDoBitInResponse(buf);
-    }
+    if (!clientWantsDo) buf = stripDnssecFromWire(buf, queryQtype);
+    // Done here rather than before caching: one cached entry serves every
+    // client, EDNS or not, DO or not, whatever case it spells the name in.
+    buf = restampReply(buf, clientQuery);
+    // A client asking for NSID has an OPT record, which restampReply kept.
     if (nsidValue !== null) buf = injectNsidToResponse(buf, nsidValue);
-    if (ttl !== null) buf = setTtlWire(buf, ttl);
+    let maxAge = null;
+    if (policy) {
+      const shaped = shapeTtlsWire(buf, policy);
+      buf = shaped.buf;
+      maxAge = httpMaxAge(policy, shaped.minTtl, buf.length >= 4 ? buf[3] & 0x0f : -1);
+    }
+    // RFC 7830 Section 3: a padded query gets a padded response; done last,
+    // once nothing else changes the size.
+    if (queryHasPadding(clientQuery)) buf = padMessage(buf, RESPONSE_PADDING_BLOCK);
     if (dnsId !== 0 && buf.length >= 2) { buf[0] = (dnsId >> 8) & 0xff; buf[1] = dnsId & 0xff; }
+    init.headers = clientHeaders(response.headers, maxAge, cfg.DEBUG);
     return new Response(buf, init);
   }
 
   if (ct.includes("dns-json")) {
     let json = await response.json();
     if (!clientWantsDo) json = stripDnssecFromJson(json, queryQtype);
-    if (ttl !== null) json = setTtlJson(json, ttl);
+    let maxAge = null;
+    if (policy) {
+      const shaped = shapeTtlsJson(json, policy);
+      json = shaped.json;
+      maxAge = httpMaxAge(policy, shaped.minTtl, json && typeof json.Status === "number" ? json.Status : -1);
+    }
+    init.headers = clientHeaders(response.headers, maxAge, cfg.DEBUG);
     return new Response(JSON.stringify(json), init);
   }
+  init.headers = clientHeaders(response.headers, null, cfg.DEBUG);
   return new Response(response.body, init);
 }
 
+/**
+ * The client TTL policy for a response (see shapeTtlsWire), or null for one
+ * that is not an answer (a locally generated error), which is left as built.
+ *
+ * An answer carries X-Blocked, set by buildResponse or
+ * buildBlockedResponseForClient and kept in the edge-cache copy. A blocked
+ * reply was built with CLIENT_BLOCKED_CACHE_TTL_SECONDS and is only capped at
+ * the time its cached entry has left; any other answer gets the record floor
+ * (MIN_CACHE_TTL_FLOOR) and the negative-caching minimum (MIN_NEGATIVE_TTL).
+ * The SOA MINIMUM is raised only for clients without DNSSEC: it is covered by
+ * the SOA's signature.
+ */
+function clientTtlPolicy(headers, clientWantsDo, cfg) {
+  const verdict = headers.get("X-Blocked");
+  if (verdict === null) return null;
+  const cap = cacheTimeLeft(headers);
+  if (verdict === "true") {
+    // The floor is the blocked TTL itself (capped at the time left), so it
+    // changes nothing for a reply built with it. It does for one cached by an
+    // earlier version, which stored record TTLs of 0 and stamped them at
+    // egress: served as stored, that would be TTL=0 for up to a day.
+    const blockedTtl = Math.max(0, Math.floor(cfg.CLIENT_BLOCKED_CACHE_TTL_SECONDS) || 0);
+    const floor = cap === null ? blockedTtl : Math.min(blockedTtl, cap);
+    return { cap, floor, negMin: floor, negMinimum: false, blocked: true, emptyTtl: blockedTtl };
+  }
+  return {
+    cap,
+    floor: cfg.MIN_CACHE_TTL_FLOOR,
+    negMin: cfg.MIN_NEGATIVE_TTL,
+    negMinimum: !clientWantsDo,
+    blocked: false,
+    emptyTtl: cfg.MIN_CACHE_TTL_FLOOR,
+  };
+}
+
+/**
+ * HTTP Cache-Control max-age for a shaped answer: the lowest answer or
+ * authority TTL the client was given, so an HTTP cache never keeps the reply
+ * longer than the client's DNS cache would keep its records (RFC 8484 S.5.1).
+ * A reply with no such record (a blocked REFUSED, an empty NOERROR) falls back
+ * to the blocked TTL or the record floor, never past the time the cached entry
+ * has left. A non-blocked reply that is neither NOERROR nor NXDOMAIN gets null
+ * (no-store).
+ */
+function httpMaxAge(policy, minTtl, rcode) {
+  if (!policy.blocked && rcode !== 0 && rcode !== 3) return null;
+  if (minTtl !== null) return minTtl;
+  const ttl = Math.max(0, Math.floor(policy.emptyTtl || 0));
+  return policy.cap === null ? ttl : Math.min(ttl, policy.cap);
+}
+
 // Headers for a response leaving the worker. putCache stores entries with the
-// worker-side Cache-Control, so a cache hit must re-derive the client value
-// from the same TTL stamped into the body, keeping header and records in step.
-function clientHeaders(headers, ttl, debug) {
+// worker-side Cache-Control, so every reply sets the client value here, from
+// the same TTLs it carries. maxAge null means no-store.
+function clientHeaders(headers, maxAge, debug) {
   const out = new Headers(headers);
 
   stripCacheBookkeeping(out);
@@ -131,15 +205,17 @@ function clientHeaders(headers, ttl, debug) {
   // Diagnostic headers are ~44% of a response on the wire, against a DNS answer
   // of well under 100 bytes. Clients never read them, and this proxy is used on
   // metered mobile and IoT links, so they are emitted only under DEBUG. They are
-  // still written to the cached copy, which is where remainingClientTtl reads
-  // the TTL budget back from.
+  // still written to the cached copy, which is where clientTtlPolicy reads
+  // the verdict back from.
   if (!debug) {
     for (const name of DIAGNOSTIC_HEADERS) out.delete(name);
   }
 
-  if (ttl !== null) {
-    out.set("Cache-Control", `public, max-age=${ttl}`);
-    if (debug) out.set("X-Client-Cache-TTL", String(ttl));
+  if (maxAge === null) {
+    out.set("Cache-Control", "no-store");
+  } else {
+    out.set("Cache-Control", `public, max-age=${maxAge}`);
+    if (debug) out.set("X-Client-Cache-TTL", String(maxAge));
   }
   return out;
 }
@@ -147,6 +223,7 @@ function clientHeaders(headers, ttl, debug) {
 // Response headers that carry diagnostics rather than protocol meaning.
 const DIAGNOSTIC_HEADERS = [
   "X-Blocked",
+  "X-Block-Signal",
   "X-Blocking-Mode",
   "X-Upstream-Index",
   "X-All-Responded",
@@ -207,21 +284,20 @@ function upstreamHost(rawUrl) {
  */
 function buildBlockedResponseForClient(blockedResult, rq) {
   const mode = rq.cfg.BLOCKING_MODE || "null";
-  const ttl = computeClientTtl(blockedResult, true, rq.cfg);
+  const ttl = rq.cfg.CLIENT_BLOCKED_CACHE_TTL_SECONDS;
   const extra = {
-    "Cache-Control": `public, max-age=${ttl}`,
     "X-Profile-Id": rq.profileId,
-    "X-Client-Cache-TTL": String(ttl),
     "X-Blocked": "true",
+    "X-Block-Signal": blockedResult.signal,
     "X-Upstream-Index": String(blockedResult.index),
     "X-Blocking-Mode": mode,
     "X-Worker-Version": VERSION,
   };
-  // Both forms leave record TTLs at 0; they are stamped at egress, where the
-  // entry's age is known, so the cached copy holds no time-relative value.
+  // Both forms carry the blocked TTL in their records and SOA. A cache hit is
+  // capped at the time the entry has left (see clientTtlPolicy).
 
   if (rq.isJsonGet) {
-    const json = buildBlockedJson(blockedResult, mode, rq.clientCd);
+    const json = buildBlockedJson(blockedResult, mode, rq.clientCd, ttl);
     return new Response(JSON.stringify(json), { status: 200, headers: dohJsonHeaders(extra) });
   }
 
@@ -230,23 +306,29 @@ function buildBlockedResponseForClient(blockedResult, rq) {
   // and an upstream template such as https://dns.nextdns.io/{PROFILE_ID} puts
   // the operator's profile id -- effectively a bearer secret -- in that path.
   const edeText = `Blocked (${upstreamHost(rq.upstreamUrls[blockedResult.index])})`;
-  const wireResp = buildBlockedResponse(rq.bodyBytes || rq.wireGetBytes, mode, { edeText });
+  const wireResp = buildBlockedResponse(rq.bodyBytes || rq.wireGetBytes, mode, { edeText, ttl });
   return new Response(wireResp, { status: 200, headers: dohWireHeaders(extra) });
 }
 
 /**
  * Build a JSON blocked response matching the configured blocking mode.
  */
-function buildBlockedJson(blockedResult, mode, clientCd = false) {
+function buildBlockedJson(blockedResult, mode, clientCd = false, ttl = 0) {
   const question = (blockedResult.json && blockedResult.json.Question) || [];
+  // RFC 2308: the same synthesized SOA the wire form carries (see
+  // buildBlockedResponse), with the blocked TTL as its TTL and MINIMUM.
+  const authority = question.length
+    ? [{ name: question[0].name, type: 6, TTL: ttl, data: blockedSoaData(ttl) }]
+    : undefined;
+  const reply = (Status) => ({ Status, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: question });
 
   switch (mode) {
     case "nxdomain":
-      return { Status: 3, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: question };
+      return { ...reply(3), Authority: authority };
     case "nodata":
-      return { Status: 0, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: question };
+      return { ...reply(0), Authority: authority };
     case "refused":
-      return { Status: 5, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: question };
+      return reply(5);
     case "null":
     default: {
       // Determine query type for appropriate null answer
@@ -254,12 +336,12 @@ function buildBlockedJson(blockedResult, mode, clientCd = false) {
       if (question.length > 0) {
         const qtype = question[0].type;
         if (qtype === 28) {
-          answers.push({ name: question[0].name, type: 28, TTL: 0, data: "::" });
+          answers.push({ name: question[0].name, type: 28, TTL: ttl, data: "::" });
         } else if (qtype === 1 || !qtype) {
-          answers.push({ name: question[0].name, type: 1, TTL: 0, data: "0.0.0.0" });
+          answers.push({ name: question[0].name, type: 1, TTL: ttl, data: "0.0.0.0" });
         }
       }
-      return { Status: 0, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: question, Answer: answers.length ? answers : undefined };
+      return { ...reply(0), Answer: answers.length ? answers : undefined };
     }
   }
 }
@@ -275,35 +357,87 @@ function fanOut(rq) {
     queryUpstream(i, u, rq.method, rq.url, rq.bodyBytes, rq.isJsonGet, rq.cfg, rq.wireGetBytes));
 }
 
-// One result per upstream, in priority order, from settled fan-out promises.
-function settledResults(settlements) {
-  return settlements.map((s, i) => s.status === "fulfilled" ? s.value : { index: i, ok: false });
-}
-
-// The shared edge cache only takes an outcome once every upstream has answered.
-// Caching a partial fan-out would let a transient upstream failure replace a
-// blocked verdict with the surviving upstream's clean answer, un-blocking the
-// domain for every client on this profile.
+// True when every upstream answered.
 function allResponded(results) {
   return results.every(r => r && r.ok);
 }
 
-// The response a settled fan-out resolves to. A block from any upstream wins
-// (lowest index first); otherwise the best clean answer (see pickBestResult).
-// Returns null when no upstream produced a usable answer.
-function resolveOutcome(results, rq) {
-  const blocked = results.find(r => r && r.ok && r.blocked);
-  if (blocked) return { result: blocked, isBlocked: true, resp: buildBlockedResponseForClient(blocked, rq) };
-  const best = pickBestResult(results);
-  if (!best) return null;
-  return { result: best, isBlocked: false, resp: buildResponse(best, rq.profileId, false, allResponded(results), rq.cfg) };
+// True when the upstreams disagree on whether the name exists: some say
+// NXDOMAIN and some do not. Which answer the client gets then depends on which
+// upstream won, so it is served but not cached. Only asked of a complete
+// fan-out, where every result is an answer.
+function hasNxdomainDisagreement(results) {
+  return results.some(r => r.nxdomain) && results.some(r => !r.nxdomain);
 }
 
-// Writes a settled fan-out's outcome to the edge cache, under allResponded's rule.
-async function cacheOutcome(cache, key, results, rq) {
-  if (!allResponded(results)) return;
-  const outcome = resolveOutcome(results, rq);
-  if (outcome) await putCache(cache, key, outcome.resp, outcome.isBlocked, rq.cfg);
+// The outcome of a set of upstream results:
+//   1. A block from any upstream wins (lowest index first); cacheable when
+//      every upstream answered.
+//   2. Otherwise the best clean answer (see pickBestResult); cacheable when
+//      every upstream answered and they agree on NXDOMAIN.
+// A partial fan-out never caches a clean answer: a transient failure of the
+// blocking upstream would otherwise un-block the domain for every client.
+// Returns null when no upstream produced a usable answer.
+function selectOutcome(results, rq) {
+  const complete = allResponded(results);
+  const blocked = results.find(r => r && r.ok && r.blocked);
+  if (blocked) {
+    return { result: blocked, isBlocked: true, cacheable: complete, resp: buildBlockedResponseForClient(blocked, rq) };
+  }
+  const best = pickBestResult(results);
+  if (!best) return null;
+  return {
+    result: best,
+    isBlocked: false,
+    cacheable: complete && !hasNxdomainDisagreement(results),
+    resp: buildResponse(best, rq.profileId, false, complete),
+  };
+}
+
+/**
+ * Fan out to every upstream and decide the outcome.
+ *
+ * Phase 1 waits for the first block, the minimum wait window or every
+ * upstream to settle, whichever comes first. A block seen while upstreams are
+ * still pending is returned at once and cached, since one upstream's block is
+ * decisive. Otherwise phase 2 waits for every upstream and applies
+ * selectOutcome.
+ *
+ * @param {object} rq - Request context (see handleRequest)
+ * @returns {Promise<{result: object, isBlocked: boolean, cacheable: boolean, resp: Response, pending?: Promise}|null>}
+ *   null when no upstream answered. An early block carries `pending`, which
+ *   settles once the remaining upstreams have.
+ */
+async function resolveUpstreams(rq) {
+  const promises = fanOut(rq);
+  const n = promises.length;
+  const arrived = new Array(n).fill(null);
+  let settled = 0;
+  const blockOrDone = new Promise(resolve => {
+    if (n === 0) resolve(false);
+    promises.forEach((p, i) => {
+      p.then(r => { arrived[i] = r; }, () => {}).finally(() => {
+        settled++;
+        if (arrived[i] && arrived[i].ok && arrived[i].blocked) resolve(true);
+        else if (settled === n) resolve(false);
+      });
+    });
+  });
+  let timer;
+  const minWait = new Promise(r => { timer = setTimeout(() => r(false), rq.cfg.MIN_WAIT_MS); });
+  const blockSeen = await Promise.race([blockOrDone, minWait]);
+  clearTimeout(timer);
+  // One result per upstream, in priority order; one that has not answered (or
+  // failed) counts as a failure.
+  const snapshot = () => arrived.map((r, i) => r || { index: i, ok: false });
+
+  if (blockSeen && settled < n) {
+    return { ...selectOutcome(snapshot(), rq), cacheable: true, pending: Promise.allSettled(promises) };
+  }
+
+  // arrived is complete here: its handlers were attached before allSettled's.
+  await Promise.allSettled(promises);
+  return selectOutcome(snapshot(), rq);
 }
 
 // ---------------------------------------------------------------------------
@@ -339,24 +473,19 @@ function startBackgroundRefresh(ctx, key, run) {
 }
 
 // Re-queries all upstreams and writes the outcome back to the edge cache under
-// the same rules as a cache miss. Called via ctx.waitUntil() after a
-// stale-but-valid cached response has already been returned to the client.
+// the same rules as a cache miss, early blocks included: without that a newly
+// blocked domain would never be refreshed into the cache. Called via
+// ctx.waitUntil() after a stale-but-valid cached response has already been
+// returned to the client.
 async function backgroundRefreshCache(cache, cacheKeyReq, rq) {
-  const results = settledResults(await Promise.allSettled(fanOut(rq)));
-  await cacheOutcome(cache, cacheKeyReq, results, rq);
+  const outcome = await resolveUpstreams(rq);
+  if (outcome && outcome.cacheable) await putCache(cache, cacheKeyReq, outcome.resp, cacheLifetime(outcome.result, outcome.isBlocked, rq.cfg));
+  if (outcome && outcome.pending) await outcome.pending;
 }
 
 // ---------------------------------------------------------------------------
 // Main handler
 // ---------------------------------------------------------------------------
-
-// True when the client supplied its own EDNS Client Subnet, in whichever request
-// format it used.
-function clientSuppliedEcs(url, bodyBytes, wireGetBytes) {
-  if (url.searchParams.has("edns_client_subnet")) return true;
-  const wire = bodyBytes || wireGetBytes;
-  return !!wire && hasEcsOption(wire);
-}
 
 export async function handleRequest(request, env, ctx) {
   const cfg = getConfig(env);
@@ -372,6 +501,12 @@ export async function handleRequest(request, env, ctx) {
         "Access-Control-Max-Age": "86400",
       },
     });
+  }
+
+  // An invalid upstream list (an unknown block signal, say) is not run with
+  // guessed settings; config.js logged every error when it compiled the list.
+  if (cfg.CONFIG_ERRORS.length) {
+    return errorResponse(500, "Server misconfigured. See the worker logs.");
   }
 
   if (request.method !== "GET" && request.method !== "POST") {
@@ -426,7 +561,14 @@ export async function handleRequest(request, env, ctx) {
     const q = jsonQuery(url);
     clientWantsDo = q.do;
     clientCd = q.cd;
-    queryQtype = DNS_TYPE_TO_NUMBER[q.type] ?? (parseInt(q.type, 10) || 1);
+    queryQtype = jsonQtype(q.type);
+    // Upstreams are asked over wire format, so a name or type with no wire
+    // form cannot be asked at all.
+    if (queryQtype === null || !buildJsonWireQuery(q.name, queryQtype, false)) {
+      return errorResponse(400,
+        JSON.stringify({ error: "Invalid DoH request. ?name= must be a valid domain name and ?type= a DNS type (name, number or TYPEnnn)." }),
+        { "Content-Type": "application/json" });
+    }
   } else {
     let wire;
     if (isWirePost) {
@@ -438,7 +580,8 @@ export async function handleRequest(request, env, ctx) {
         wire = base64urlToBytes(url.searchParams.get("dns") || "", cfg.MAX_DNS_MESSAGE_SIZE);
       } catch (e) {
         if (e instanceof RangeError) return errorResponse(413, "Content Too Large.");
-        // RFC 8484 S.4.1: the ?dns= value MUST be a valid non-padding base64url string.
+        // RFC 8484 Section 6: the ?dns= value is base64url without padding;
+        // a complete padding is tolerated (see base64urlToBytes).
         return errorResponse(400, "Bad Request. Invalid base64url encoding in ?dns= parameter.");
       }
     }
@@ -454,7 +597,8 @@ export async function handleRequest(request, env, ctx) {
     // messages must never carry one client's transaction ID; applyClientEdns
     // restores the original ID on the direct reply.
     wire[0] = 0; wire[1] = 0;
-    clientWantsDo = hasDoBit(wire);
+    const opt = parseOpt(wire);
+    clientWantsDo = !!opt && opt.doBit;
     queryQtype = extractQueryNameType(wire)?.qtype ?? 1;
     if (isWirePost) bodyBytes = wire; else wireGetQueryBytes = wire;
     if (cfg.DEBUG) {
@@ -468,7 +612,24 @@ export async function handleRequest(request, env, ctx) {
   const nsidValue = cfg.PRIVACY_NSID_MODE === "substitute" && hasNsidRequest(bodyBytes || wireGetQueryBytes)
     ? cfg.PRIVACY_NSID_VALUE
     : null;
-  const reply = (resp, nsid = nsidValue) => applyClientEdns(resp, clientDnsId, nsid, clientWantsDo, queryQtype, cfg);
+  const reply = (resp, nsid = nsidValue) => applyClientEdns(resp, clientDnsId, bodyBytes || wireGetQueryBytes, nsid, clientWantsDo, queryQtype, cfg);
+
+  // Locally generated wire error for this query (never cached; no NSID),
+  // fitted to the client like any reply: a query with an OPT record in its
+  // additional section gets one back, FORMERR included (RFC 6891 Sections
+  // 6.1.1 and 7), with its DO bit (RFC 3225 Section 3) and, when it asked,
+  // padding (RFC 7830 Section 4). An OPT record that cannot be read at all
+  // (cut short) gets none: there is no DO bit to copy.
+  const wireError = (rcode) =>
+    reply(dnsErrorResponse(buildErrorResponse(bodyBytes || wireGetQueryBytes, rcode), dohWireHeaders, profileId), null);
+
+  // Queries the proxy does not forward are answered before the cache: they
+  // never reach an upstream, so there is nothing to look up or store.
+  const rejectRcode = isJsonGet ? null : queryRejection(bodyBytes || wireGetQueryBytes);
+  if (rejectRcode !== null) {
+    if (cfg.DEBUG) console.log(`[DoH] Query rejected locally rcode=${rejectRcode} profileId=${profileId}`);
+    return wireError(rejectRcode);
+  }
 
   // Everything the fan-out, outcome and refresh paths need about this request.
   const rq = {
@@ -483,18 +644,17 @@ export async function handleRequest(request, env, ctx) {
     cfg,
   };
 
-  // Cache lookup
-  // In ECS forward mode the client's own subnet is sent upstream and changes the
-  // answer, but the edge cache is shared by every client on the profile and its
-  // key does not include the subnet. Sharing such an answer would both leak one
-  // client's network to others and let the first requester steer everyone to its
-  // CDN edge, so these requests bypass the shared cache in both directions.
-  // strip (the default) and substitute are unaffected: neither varies by client.
-  const ecsForwarded = cfg.PRIVACY_ECS_MODE === "forward" && clientSuppliedEcs(url, bodyBytes, wireGetQueryBytes);
+  // In ECS forward mode the client's own subnet goes upstream and shapes the
+  // answer, so the answer is cached under that subnet (RFC 7871 Section 7.3)
+  // and only served to clients that send the same one. A subnet that is not
+  // forwarded (private, malformed, or another mode) leaves the key unchanged.
+  const ecsSubnet = cfg.PRIVACY_ECS_MODE !== "forward" ? null
+    : isJsonGet ? forwardedJsonEcsSubnet(url.searchParams.get("edns_client_subnet"))
+    : forwardedEcsSubnet(bodyBytes || wireGetQueryBytes);
 
   const cache = caches.default;
-  const cacheKey = await buildCacheKey(profileId, url, bodyBytes, wireGetQueryBytes);
-  const cached = ecsForwarded ? null : await cache.match(cacheKey);
+  const cacheKey = await buildCacheKey(profileId, url, bodyBytes, wireGetQueryBytes, ecsSubnet);
+  const cached = await cache.match(cacheKey);
   if (cached) {
     if (cfg.DEBUG) console.log(`[DoH] Cache HIT  profileId=${profileId}`);
     // Stale-while-revalidate: refresh in the background when remaining TTL is low.
@@ -506,65 +666,29 @@ export async function handleRequest(request, env, ctx) {
   }
   if (cfg.DEBUG) console.log(`[DoH] Cache MISS - querying ${cfg.UPSTREAM_COUNT} upstreams`);
 
-  const promises = fanOut(rq);
-
-  // Phase 1: wait for the first upstream to confirm a block, or for every
-  // upstream to settle, or for the minimum wait window -- whichever is first.
-  const firstBlock = new Promise(resolve => {
-    let pending = promises.length;
-    if (pending === 0) resolve(null);
-    for (const p of promises) {
-      p.then(r => { if (r.ok && r.blocked) resolve(r); }, () => {})
-        .finally(() => { if (--pending === 0) resolve(null); });
-    }
-  });
-  const minWait = new Promise(r => setTimeout(() => r(null), cfg.MIN_WAIT_MS));
-  const blocked = await Promise.race([firstBlock, minWait]);
-
-  // Early block return: answer as soon as one upstream reports a block, then
-  // finish the fan-out in the background and cache its outcome if every
-  // upstream answered -- the same rule phase 2 applies. A resolver block is
-  // among the fastest answers an upstream produces, so almost every block takes
-  // this path; without the deferred write the edge cache would never hold one
-  // and each repeat query would re-run the whole fan-out.
-  if (blocked) {
-    if (cfg.DEBUG) console.log(`[DoH] Early BLOCKED from upstream[${blocked.index}] (${rq.upstreamUrls[blocked.index]})`);
-    if (!ecsForwarded) {
-      ctx.waitUntil(Promise.allSettled(promises).then(settled => cacheOutcome(cache, cacheKey, settledResults(settled), rq)));
-    }
-    return reply(buildBlockedResponseForClient(blocked, rq));
-  }
-
-  // Phase 2: wait for all upstreams to finish
-  const results = settledResults(await Promise.allSettled(promises));
-  const complete = allResponded(results);
-  const outcome = resolveOutcome(results, rq);
+  const outcome = await resolveUpstreams(rq);
   if (outcome) {
     if (cfg.DEBUG) {
       const r = outcome.result;
-      console.log(`[DoH] ${outcome.isBlocked ? "BLOCKED by" : "OK from"} upstream[${r.index}] (${rq.upstreamUrls[r.index]})  hasDnssec=${!!r.hasDnssec}  allResponded=${complete}`);
+      console.log(`[DoH] ${outcome.isBlocked ? `BLOCKED (${r.signal}) by` : "OK from"} upstream[${r.index}] (${rq.upstreamUrls[r.index]})  hasDnssec=${!!r.hasDnssec}  early=${!!outcome.pending}  cacheable=${outcome.cacheable}`);
     }
-    if (complete && !ecsForwarded) ctx.waitUntil(putCache(cache, cacheKey, outcome.resp.clone(), outcome.isBlocked, cfg));
+    if (outcome.cacheable) ctx.waitUntil(putCache(cache, cacheKey, outcome.resp.clone(), cacheLifetime(outcome.result, outcome.isBlocked, cfg)));
+    // Let the slower upstreams finish (their server cookies are still learnt).
+    if (outcome.pending) ctx.waitUntil(outcome.pending);
     return reply(outcome.resp);
   }
 
-  // All upstreams failed: build a synthetic SERVFAIL from the original query,
-  // returned with HTTP 200 (RFC 8484 s4.2.1) and Cache-Control: no-store so
-  // the error is never cached (RFC 2308).
-  if (cfg.DEBUG) console.log(`[DoH] All ${cfg.UPSTREAM_COUNT} upstreams failed (SERVFAIL) profileId=${profileId}`);
-
-  // Both forms leave through reply(), like every other answer, so the
-  // diagnostic headers are dropped unless DEBUG is on.
-  const servfailExtra = { "Cache-Control": "no-store", "X-Profile-Id": profileId, "X-Worker-Version": VERSION };
+  // No upstream answered: reply SERVFAIL, built from the original query. It
+  // leaves through reply(), like every other answer, so the diagnostic headers
+  // are dropped unless DEBUG is on.
+  if (cfg.DEBUG) console.log(`[DoH] All ${cfg.UPSTREAM_COUNT} upstreams failed profileId=${profileId}`);
 
   if (isJsonGet) {
-    // JSON DoH: return SERVFAIL as application/dns-json (Status=2)
     const qname = url.searchParams.get("name") || ".";
-    const servfailJson = { Status: 2, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: [{ name: qname, type: queryQtype }] };
-    return reply(new Response(JSON.stringify(servfailJson), { status: 200, headers: dohJsonHeaders(servfailExtra) }), null);
+    const errorJson = { Status: 2, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: [{ name: qname, type: queryQtype }] };
+    return reply(dnsErrorResponse(JSON.stringify(errorJson), dohJsonHeaders, profileId), null);
   }
 
-  // Wire DoH (POST or GET): build SERVFAIL from original query bytes.
-  const servfailWire = buildServfailResponse(bodyBytes || wireGetQueryBytes);
-  return reply(new Response(servfailWire, { status: 200, headers: dohWireHeaders(servfailExtra) }), null);
+  // Wire DoH (POST or GET): built from the original query bytes.
+  return wireError(2);
 }

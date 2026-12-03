@@ -24,6 +24,7 @@ import { handleRequest } from "../../src/handler.js";
 // production omits them to save bytes on metered links.
 const DEBUG_ENV = { DEBUG: "true" };
 import { makeFakeCache, dispatch } from "../helpers/worker.js";
+import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
 import { buildDnsResponse } from "../../src/dns.js";
 
 // ---------------------------------------------------------------------------
@@ -35,11 +36,10 @@ function makeUrl(search) {
 }
 
 
-function makeUpstreamResponse(body, contentType = "application/dns-json") {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "Content-Type": contentType },
-  });
+// Upstreams are asked over wire format: the reply the JSON-form body describes,
+// to the query the fetch carried.
+function makeUpstreamResponse(body) {
+  return (u, i) => wireReplyResponse(body, sentQuery(u, i));
 }
 
 // ---------------------------------------------------------------------------
@@ -105,9 +105,10 @@ describe("RFC 4343 - Integration: case-insensitive cache lookup", () => {
 
     const normalResp = { Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }] };
     let callCount = 0;
-    fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+    const reply = makeUpstreamResponse(normalResp);
+    fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (u, i) => {
       callCount++;
-      return Promise.resolve(makeUpstreamResponse(normalResp));
+      return reply(u, i);
     });
   });
 
@@ -186,7 +187,7 @@ describe("Block detection - no usable IP leak in blocked response", () => {
       Status: 0,
       Answer: [{ name: "blocked.example.", type: 1, TTL: 86400, data: "0.0.0.0" }],
     };
-    fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
       makeUpstreamResponse(blockedJsonBody)
     );
   });
@@ -233,7 +234,7 @@ describe("Block detection - no usable IP leak in blocked response", () => {
       Status: 0,
       Answer: [{ name: "blocked.example.", type: 28, TTL: 86400, data: "::" }],
     };
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(makeUpstreamResponse(blockedAAAA));
+    vi.spyOn(globalThis, "fetch").mockImplementation(makeUpstreamResponse(blockedAAAA));
 
     const req = new Request("https://worker.example.com/dns-query?name=blocked.example&type=AAAA");
     const resp = await handleRequest(req, DEBUG_ENV, { waitUntil: () => {} });

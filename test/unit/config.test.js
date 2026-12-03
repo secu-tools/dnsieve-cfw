@@ -12,7 +12,7 @@ import {
   MIN_CACHE_TTL_FLOOR,
   WORKER_CACHE_TTL_SECONDS,
   WORKER_BLOCKED_CACHE_TTL_SECONDS,
-  CLIENT_CACHE_TTL_SECONDS,
+  MIN_NEGATIVE_TTL,
   CLIENT_BLOCKED_CACHE_TTL_SECONDS,
   UPSTREAM_SERVERS,
   MAX_DNS_MESSAGE_SIZE,
@@ -43,9 +43,24 @@ describe("Configuration constants", () => {
     expect(MIN_CACHE_TTL_FLOOR).toBeGreaterThanOrEqual(1);
   });
 
-  it("blocked cache TTLs are longer than normal TTLs", () => {
+  it("has the documented TTL defaults", () => {
+    expect(MIN_CACHE_TTL_FLOOR).toBe(600);
+    expect(MIN_NEGATIVE_TTL).toBe(600);
+    expect(WORKER_CACHE_TTL_SECONDS).toBe(1800);
+    expect(WORKER_BLOCKED_CACHE_TTL_SECONDS).toBe(86400);
+    expect(CLIENT_BLOCKED_CACHE_TTL_SECONDS).toBe(86400);
+  });
+
+  it("blocked cache lifetime is longer than the normal floor", () => {
     expect(WORKER_BLOCKED_CACHE_TTL_SECONDS).toBeGreaterThan(WORKER_CACHE_TTL_SECONDS);
-    expect(CLIENT_BLOCKED_CACHE_TTL_SECONDS).toBeGreaterThan(CLIENT_CACHE_TTL_SECONDS);
+  });
+
+  it("getConfig reads MIN_NEGATIVE_TTL and drops CLIENT_CACHE_TTL_SECONDS", () => {
+    const cfg = getConfig({ MIN_NEGATIVE_TTL: "42", CLIENT_CACHE_TTL_SECONDS: "1800" });
+    expect(cfg.MIN_NEGATIVE_TTL).toBe(42);
+    expect("CLIENT_CACHE_TTL_SECONDS" in cfg).toBe(false);
+    expect(getConfig({}).MIN_NEGATIVE_TTL).toBe(600);
+    expect(getConfig({ MIN_NEGATIVE_TTL: "" }).MIN_NEGATIVE_TTL).toBe(600);
   });
 
   it("UPSTREAM_SERVERS is a non-empty array", () => {
@@ -82,7 +97,7 @@ describe("Configuration constants", () => {
   it("TTLs conform to reasonable real-world bounds", () => {
     // Arbitrary sanity checks for bounds
     expect(WORKER_CACHE_TTL_SECONDS).toBeLessThanOrEqual(86400 * 30); 
-    expect(CLIENT_CACHE_TTL_SECONDS).toBeLessThanOrEqual(86400 * 30);
+    expect(CLIENT_BLOCKED_CACHE_TTL_SECONDS).toBeLessThanOrEqual(86400 * 30);
   });
 });
 

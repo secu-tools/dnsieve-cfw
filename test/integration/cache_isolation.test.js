@@ -14,6 +14,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { handleRequest } from "../../src/handler.js";
 import { makeFakeCache, dispatch } from "../helpers/worker.js";
 import { buildDnsQuery, buildDnsQueryWithDo, buildDnsResponse } from "../../src/dns.js";
+import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
 
 
 
@@ -131,10 +132,7 @@ describe("JSON GET - ?cd=1 responses are cached separately from cd=0", () => {
   };
 
   function makeJsonFetch() {
-    return vi.fn(async () =>
-      new Response(JSON.stringify(jsonOkBody), {
-        headers: { "Content-Type": "application/dns-json" },
-      })
+    return vi.fn(async (u, i) => wireReplyResponse(jsonOkBody, sentQuery(u, i))
     );
   }
 

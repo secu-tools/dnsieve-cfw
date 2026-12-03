@@ -8,7 +8,7 @@
 import { describe, it, expect } from "vitest";
 import {
   stripDnssecFromWire, processEdnsOutgoing, processEdnsIncoming, buildBlockedResponse,
-  buildServfailResponse, wireToJson, parseRdata, buildDnsQuery, buildDnsResponse,
+  buildErrorResponse, wireToJson, parseRdata, buildDnsQuery, buildDnsResponse,
   hasDoBit, hasNsidRequest,
 } from "../../src/dns.js";
 
@@ -139,7 +139,7 @@ describe("synthesised blocked responses stay self-consistent", () => {
   it("SERVFAIL drops a question that runs past the query instead of copying it short", () => {
     const q = buildDnsQuery("a.example", 1);
     q[5] = 3; // QDCOUNT=3 over a single question
-    const r = buildServfailResponse(q);
+    const r = buildErrorResponse(q, 2);
     expect(r.length).toBe(12);
     expect((r[4] << 8) | r[5]).toBe(0); // QDCOUNT
     expect(r[3] & 0x0f).toBe(2);        // still SERVFAIL

@@ -38,7 +38,9 @@ import {
   stripDnssecFromJson,
   extractQueryNameType,
   DNS_TYPE_TO_NUMBER,
+  skipName,
 } from "../../src/dns.js";
+import { wireReply, wireReplyResponse, sentQuery } from "../helpers/wire.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -193,42 +195,20 @@ describe("RFC 4035 SS.3.2.1 - Upstream always receives DO=1", () => {
     }
   });
 
-  it("JSON GET: upstream always receives do=1 query parameter", async () => {
-    const capturedUrls = [];
-    globalThis.fetch = vi.fn(async (url) => {
-      capturedUrls.push(url);
-      return new Response(JSON.stringify({ Status: 0, Answer: [] }), {
-        headers: { "Content-Type": "application/dns-json" },
-      });
+  // JSON clients are asked upstream over wire format, with the same OPT
+  // record a wire client's query gets.
+  it.each(["", "&do=1", "&do=0"])("JSON GET%s: the upstream wire query carries DO=1", async (param) => {
+    const captured = [];
+    globalThis.fetch = vi.fn(async (u, i) => {
+      const query = sentQuery(u, i);
+      captured.push(query);
+      return wireReplyResponse({ Status: 0, Answer: [] }, query);
     });
 
-    // Client query without ?do=
-    const req = new Request("https://w.example.com/dns-query?name=example.com&type=A");
-    await dispatch(req);
+    await dispatch(new Request(`https://w.example.com/dns-query?name=example.com&type=A${param}`));
 
-    expect(capturedUrls.length).toBeGreaterThan(0);
-    for (const u of capturedUrls) {
-      const parsed = new URL(u);
-      expect(parsed.searchParams.get("do")).toBe("1");
-    }
-  });
-
-  it("JSON GET: upstream receives do=1 even when client explicitly sent do=1", async () => {
-    const capturedUrls = [];
-    globalThis.fetch = vi.fn(async (url) => {
-      capturedUrls.push(url);
-      return new Response(JSON.stringify({ Status: 0, Answer: [] }), {
-        headers: { "Content-Type": "application/dns-json" },
-      });
-    });
-
-    const req = new Request("https://w.example.com/dns-query?name=example.com&type=A&do=1");
-    await dispatch(req);
-
-    for (const u of capturedUrls) {
-      const parsed = new URL(u);
-      expect(parsed.searchParams.get("do")).toBe("1");
-    }
+    expect(captured.length).toBeGreaterThan(0);
+    for (const query of captured) expect(hasDoBit(query)).toBe(true);
   });
 });
 
@@ -283,9 +263,7 @@ describe("RFC 4035 SS.3.1.4.1 - DNSSEC stripping for non-DO clients (wire POST)"
 describe("RFC 4035 SS.3.1.4.1 - DNSSEC stripping for non-DO clients (JSON GET)", () => {
   it("non-DO client does not receive RRSIG in JSON response", async () => {
     const jsonResp = buildJsonResponseWithRrsig("example.com.", "1.2.3.4");
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(jsonResp), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(jsonResp, sentQuery(u, i)));
 
     // JSON GET without ?do= -> DO=0
     const req = new Request("https://w.example.com/dns-query?name=example.com&type=A");
@@ -299,9 +277,7 @@ describe("RFC 4035 SS.3.1.4.1 - DNSSEC stripping for non-DO clients (JSON GET)",
 
   it("DO client receives RRSIG in JSON response (?do=1)", async () => {
     const jsonResp = buildJsonResponseWithRrsig("example.com.", "1.2.3.4");
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(jsonResp), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(jsonResp, sentQuery(u, i)));
 
     const req = new Request("https://w.example.com/dns-query?name=example.com&type=A&do=1");
     const { response } = await dispatch(req);
@@ -326,9 +302,7 @@ describe("RFC 4035 - Explicitly queried DNSSEC type is not stripped", () => {
         { name: "example.com.", type: 46, TTL: 300, data: "1 8 2 300 1610000000 1600000000 1234 . deadbeef=" },
       ],
     };
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(jsonResp), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(jsonResp, sentQuery(u, i)));
 
     // Client requests RRSIG directly but does not set DO bit (do= absent)
     const req = new Request("https://w.example.com/dns-query?name=example.com&type=RRSIG");
@@ -347,9 +321,7 @@ describe("RFC 4035 - Explicitly queried DNSSEC type is not stripped", () => {
         { name: "example.com.", type: 48, TTL: 300, data: "257 3 8 BASE64KEY==" },
       ],
     };
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(jsonResp), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(jsonResp, sentQuery(u, i)));
 
     const req = new Request("https://w.example.com/dns-query?name=example.com&type=DNSKEY");
     const { response } = await dispatch(req);
@@ -667,5 +639,138 @@ describe("extractQueryNameType", () => {
     const buf = buildDnsQuery("example.com", 1);
     buf[4] = 0; buf[5] = 0; // QDCOUNT=0
     expect(extractQueryNameType(buf)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RFC 3225 Section 3: no DNSSEC records in any section for a non-DO client
+// ---------------------------------------------------------------------------
+
+// The record types in each section of a wire message: [answer, authority,
+// additional].
+function sectionTypes(buf) {
+  const counts = [(buf[6] << 8) | buf[7], (buf[8] << 8) | buf[9], (buf[10] << 8) | buf[11]];
+  let off = 12;
+  for (let q = 0; q < ((buf[4] << 8) | buf[5]); q++) off = skipName(buf, off) + 4;
+  return counts.map(n => {
+    const types = [];
+    for (let i = 0; i < n; i++) {
+      off = skipName(buf, off);
+      types.push((buf[off] << 8) | buf[off + 1]);
+      off += 10 + ((buf[off + 8] << 8) | buf[off + 9]);
+    }
+    return types;
+  });
+}
+
+// An MX answer from a signed zone, with signed records in every section. For
+// a query of type RRSIG the answer is RRSIGs.
+const signedEverywhere = (qtype) => ({
+  Status: 0,
+  Answer: qtype === 46
+    ? [{ name: "example.com.", type: 46, TTL: 300 }, { name: "example.com.", type: 46, TTL: 300 }]
+    : [{ name: "example.com.", type: 15, TTL: 300, data: "10 mail.example.com." },
+       { name: "example.com.", type: 46, TTL: 300 }],
+  Authority: [{ name: "example.com.", type: 47, TTL: 300 }, { name: "example.com.", type: 46, TTL: 300 }],
+  Additional: [
+    { name: "mail.example.com.", type: 1, TTL: 300, data: "192.0.2.25" },
+    { name: "mail.example.com.", type: 46, TTL: 300 },
+    { name: "example.com.", type: 48, TTL: 300 },
+    { name: "example.com.", type: 50, TTL: 300 },
+  ],
+});
+
+describe("RFC 3225 S3 - Additional section DNSSEC records (stripDnssecFromWire)", () => {
+  it("drops RRSIG, DNSKEY and NSEC3 from Additional and keeps glue and OPT", () => {
+    const reply = wireReply(signedEverywhere(15), buildDnsQueryWithDo("example.com", 15, 0, true));
+    expect(sectionTypes(reply)[2]).toEqual([1, 46, 48, 50, 41]);
+    const out = stripDnssecFromWire(reply, 15);
+    expect(sectionTypes(out)).toEqual([[15], [], [1, 41]]);
+  });
+
+  it("drops them from Additional even when they are the queried type", () => {
+    // The explicit-request exception covers the answer to the question
+    // only; signatures over glue or the referral are not that answer.
+    const reply = wireReply(signedEverywhere(46), buildDnsQueryWithDo("example.com", 46, 0, true));
+    expect(sectionTypes(stripDnssecFromWire(reply, 46))).toEqual([[46, 46], [], [1, 41]]);
+  });
+
+  it("strips an Additional-only RRSIG when Answer and Authority are clean", () => {
+    const reply = wireReply({
+      Status: 0,
+      Answer: [{ name: "example.com.", type: 15, TTL: 300, data: "10 mail.example.com." }],
+      Additional: [
+        { name: "mail.example.com.", type: 1, TTL: 300, data: "192.0.2.25" },
+        { name: "mail.example.com.", type: 46, TTL: 300 },
+      ],
+    }, buildDnsQuery("example.com", 15));
+    const out = stripDnssecFromWire(reply, 15);
+    expect(out).not.toBe(reply);
+    expect(sectionTypes(out)).toEqual([[15], [], [1]]);
+  });
+
+  it("an Additional section that does not parse is kept as is; Answer is still stripped", () => {
+    // ARCOUNT claims one more record than the bytes hold. Stripping the
+    // Answer must not depend on a damaged tail, and the tail is carried over
+    // untouched rather than cut mid-record.
+    const reply = wireReply(signedEverywhere(15), buildDnsQuery("example.com", 15));
+    reply[11] += 1;
+    const out = stripDnssecFromWire(reply, 15);
+    expect((out[6] << 8) | out[7]).toBe(1);
+    expect((out[8] << 8) | out[9]).toBe(0);
+    expect((out[10] << 8) | out[11]).toBe((reply[10] << 8) | reply[11]);
+    expect(out.length).toBeLessThan(reply.length);
+    expect(Array.from(out.subarray(out.length - 20))).toEqual(Array.from(reply.subarray(reply.length - 20)));
+  });
+
+  it("leaves a reply untouched when only OPT is in Additional", () => {
+    const reply = wireReply({ Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }] },
+      buildDnsQueryWithDo("example.com", 1, 0, true));
+    expect(stripDnssecFromWire(reply, 1)).toBe(reply);
+  });
+});
+
+describe("RFC 3225 S3 - Additional section DNSSEC records (end to end)", () => {
+  const post = (body) => new Request("https://w.example.com/dns-query", {
+    method: "POST", headers: { "Content-Type": "application/dns-message" }, body,
+  });
+
+  it("a non-DO client gets no DNSSEC records in any section; a DO client gets them all", async () => {
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(signedEverywhere(15), sentQuery(u, i)));
+    const cache = makeFakeCache();
+
+    const plain = await dispatch(post(buildDnsQuery("example.com", 15)), { cache });
+    expect(sectionTypes(new Uint8Array(await plain.response.arrayBuffer()))).toEqual([[15], [], [1]]);
+
+    const signed = await dispatch(post(buildDnsQueryWithDo("example.com", 15, 0, true)), { cache });
+    expect(sectionTypes(new Uint8Array(await signed.response.arrayBuffer())))
+      .toEqual([[15, 46], [47, 46], [1, 46, 48, 50, 41]]);
+  });
+
+  it("a non-DO type=RRSIG query keeps the RRSIG answer and loses the rest", async () => {
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(signedEverywhere(46), sentQuery(u, i)));
+    const { response } = await dispatch(post(buildDnsQuery("example.com", 46)));
+    expect(sectionTypes(new Uint8Array(await response.arrayBuffer()))).toEqual([[46, 46], [], [1]]);
+  });
+});
+
+describe("stripDnssecFromJson - Additional", () => {
+  it("removes DNSSEC records from an Additional array and keeps the rest", () => {
+    const json = {
+      Status: 0,
+      Answer: [{ name: "example.com.", type: 15, TTL: 300, data: "10 mail.example.com." }],
+      Additional: [
+        { name: "mail.example.com.", type: 1, TTL: 300, data: "192.0.2.25" },
+        { name: "mail.example.com.", type: 46, TTL: 300, data: "x" },
+      ],
+    };
+    const out = stripDnssecFromJson(json, 15);
+    expect(out.Additional.map(rr => rr.type)).toEqual([1]);
+    expect(json.Additional.length).toBe(2); // input not mutated
+  });
+
+  it("strips Additional DNSSEC records even for the queried type", () => {
+    const json = { Status: 0, Additional: [{ name: "a.example.", type: 46, TTL: 300, data: "x" }] };
+    expect(stripDnssecFromJson(json, 46).Additional).toEqual([]);
   });
 });

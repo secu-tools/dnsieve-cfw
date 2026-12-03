@@ -25,23 +25,12 @@
 //     built from that same reading.
 // DNS transaction ID is always 0 in cached messages (RFC 8484 SS.4.1).
 
-import { toASCII, normalizeType, stripBase64Padding, extractMinTtlWire, extractMinTtl, wireQueryKey, extractHeaderFlags, base64urlToBytes, bytesToHex } from "./dns.js";
+import { asciiLower, toASCII, normalizeType, stripBase64Padding, extractMinTtlWire, extractMinTtl, wireQueryKey, extractHeaderFlags, base64urlToBytes, bytesToHex } from "./dns.js";
 import {
-  MIN_CACHE_TTL_FLOOR,
   WORKER_CACHE_TTL_SECONDS,
   WORKER_BLOCKED_CACHE_TTL_SECONDS,
-  CLIENT_CACHE_TTL_SECONDS,
-  CLIENT_BLOCKED_CACHE_TTL_SECONDS,
   CACHE_RENEW_PERCENT,
 } from "./config.js";
-
-// Lower-cases ASCII letters only. String.prototype.toLowerCase is
-// Unicode-aware and maps U+212A KELVIN SIGN to ASCII "k", which would key
-// "faceboo" + U+212A + ".com" as facebook.com; DNS folds ASCII case and
-// nothing else (RFC 4343 Section 3).
-function asciiLower(s) {
-  return s.replace(/[A-Z]+/g, m => m.toLowerCase());
-}
 
 // Canonical form of a JSON ?name= value: no trailing dot, IDNs as punycode.
 // jsonQuery forwards this exact string upstream, so the key and the query
@@ -134,44 +123,53 @@ export function jsonQuery(url) {
 
 // Cache-key suffix isolating non-standard queries in their own namespace.
 //
-// The cache key is deliberately shared across request forms and DO values,
-// but header flags that change what the upstream returns MUST partition the
+// Header flags that change what the upstream returns must partition the
 // cache: a CD=1 query bypasses upstream DNSSEC validation (RFC 4035 S3.2.2),
-// an RD=0 query is answered without recursion, and a non-QUERY opcode yields
-// NOTIMP. Without this, an attacker could poison the shared entry that
-// standard queries for the same name/type are served from.
+// so sharing its entry would let one client poison others. The opcode is
+// always 0 in practice (others get NOTIMP first) but stays in the key. RD is
+// not part of it: upstreams are always asked with RD=1 ("r1").
 //
-// Standard queries (opcode QUERY, RD=1, CD=0) return "" so the established
-// key format is unchanged for them. The suffix cannot collide with the type
-// segment: normalizeType upper-cases client-supplied types, while this suffix
-// contains lower-case letters.
-function queryFlagsVariant(opcode, rd, cd) {
-  if (opcode === 0 && rd && !cd) return "";
-  return `!o${opcode}r${rd ? 1 : 0}c${cd ? 1 : 0}`;
+// Standard queries (opcode QUERY, CD=0) return "". The lower-case suffix
+// cannot collide with the upper-cased type segment.
+function queryFlagsVariant(opcode, cd) {
+  if (opcode === 0 && !cd) return "";
+  return `!o${opcode}r1c${cd ? 1 : 0}`;
 }
 
 // Extracts the flags variant from a wire-format query header.
 function wireFlagsVariant(buf) {
   const flags = extractHeaderFlags(buf);
-  return flags ? queryFlagsVariant(flags.opcode, flags.rd, flags.cd) : "";
+  return flags ? queryFlagsVariant(flags.opcode, flags.cd) : "";
+}
+
+// Cache-key suffix for the client subnet ECS forward mode sends upstream
+// ("" when none is). Answers from ECS-aware upstreams are tailored to that
+// subnet, so RFC 7871 Section 7.3 caches them per subnet: without this one
+// client's answer, and its subnet in the reply, would be served to all. The
+// lower-case "e" keeps it apart from the upper-cased type segment and from the
+// other suffixes.
+function ecsVariant(ecsSubnet) {
+  return ecsSubnet ? `!e${encodeURIComponent(ecsSubnet)}` : "";
 }
 
 // Name+type key for a plain wire query, or null when wireQueryKey says the
 // query carries more than name and type describe.
-function wireNameKey(profileId, buf) {
+function wireNameKey(profileId, buf, ecsSubnet) {
   const meta = wireQueryKey(buf);
-  return meta && keyRequest(profileId, meta.name, normalizeType(String(meta.qtype)), wireFlagsVariant(buf));
+  return meta && keyRequest(profileId, meta.name, normalizeType(String(meta.qtype)), wireFlagsVariant(buf) + ecsVariant(ecsSubnet));
 }
 
 // Builds the cache lookup key for a request.
 // wireGetBytes: optional pre-decoded ?dns= payload (the handler already
 // base64url-decodes wire GET requests; passing it here avoids a second decode).
+// ecsSubnet: the subnet ECS forward mode sends upstream, or null (see
+// ecsVariant). The byte-level fallback keys already cover the client's ECS.
 // Returns a Request for synchronous paths (JSON GET, plain wire queries and the
 // wire GET fallback) or a Promise<Request> for the wire POST fallback (SHA-256).
-export function buildCacheKey(profileId, url, bodyBytes, wireGetBytes = null) {
+export function buildCacheKey(profileId, url, bodyBytes, wireGetBytes = null, ecsSubnet = null) {
   // Wire POST: name+type for plain queries, else a hash of the exact bytes.
   if (bodyBytes) {
-    return wireNameKey(profileId, bodyBytes) || buildCacheKeyAsync(profileId, bodyBytes);
+    return wireNameKey(profileId, bodyBytes, ecsSubnet) || buildCacheKeyAsync(profileId, bodyBytes);
   }
 
   // Wire GET: use pre-decoded bytes when supplied, otherwise decode base64url
@@ -182,7 +180,7 @@ export function buildCacheKey(profileId, url, bodyBytes, wireGetBytes = null) {
         buf = base64urlToBytes(url.searchParams.get("dns") || "");
       } catch { buf = null; }
     }
-    const key = buf && wireNameKey(profileId, buf);
+    const key = buf && wireNameKey(profileId, buf, ecsSubnet);
     if (key) return key;
     // Fallback: use stripped base64url directly as the key segment
     return new Request(
@@ -192,10 +190,10 @@ export function buildCacheKey(profileId, url, bodyBytes, wireGetBytes = null) {
   }
 
   // JSON GET. The JSON API has no opcode/RD equivalent (always QUERY with
-  // recursion), but ?cd= is forwarded upstream and must partition the cache
-  // like the wire-format CD bit does.
+  // recursion), but ?cd= is sent upstream as the CD bit and must partition
+  // the cache like a wire client's CD bit does.
   const q = jsonQuery(url);
-  return keyRequest(profileId, q.name, q.type, queryFlagsVariant(0, true, q.cd) + JSON_FORMAT_VARIANT);
+  return keyRequest(profileId, q.name, q.type, queryFlagsVariant(0, q.cd) + ecsVariant(ecsSubnet) + JSON_FORMAT_VARIANT);
 }
 
 async function buildCacheKeyAsync(profileId, bodyBytes) {
@@ -203,15 +201,29 @@ async function buildCacheKeyAsync(profileId, bodyBytes) {
   return new Request(`https://doh-cache.internal/${profileId}/wire/${bytesToHex(hash)}`, { method: "GET" });
 }
 
-// Writes a response clone to the edge cache with the worker-side TTL header applied.
-export async function putCache(cache, key, response, isBlocked, cfg) {
+/**
+ * How long the edge cache keeps an outcome, in seconds: a block for
+ * WORKER_BLOCKED_CACHE_TTL_SECONDS, an answer for its lowest record TTL but at
+ * least WORKER_CACHE_TTL_SECONDS.
+ *
+ * @param {object} result - The upstream result the response was built from
+ * @param {boolean} isBlocked
+ * @param {object} [cfg]
+ * @returns {number}
+ */
+export function cacheLifetime(result, isBlocked, cfg) {
+  if (isBlocked) return cfg ? cfg.WORKER_BLOCKED_CACHE_TTL_SECONDS : WORKER_BLOCKED_CACHE_TTL_SECONDS;
+  const floor = cfg ? cfg.WORKER_CACHE_TTL_SECONDS : WORKER_CACHE_TTL_SECONDS;
+  const lowest = result.wire ? extractMinTtlWire(result.raw) : (result.json ? extractMinTtl(result.json) : null);
+  return Math.max(lowest ?? 0, floor);
+}
+
+// Writes a response clone to the edge cache, kept for ttl seconds. A zero
+// lifetime means do not cache: the write is skipped.
+export async function putCache(cache, key, response, ttl) {
+  const wTtl = Math.floor(ttl);
+  if (!(wTtl > 0)) return;
   try {
-    const wTtl = Math.max(
-      isBlocked
-        ? (cfg ? cfg.WORKER_BLOCKED_CACHE_TTL_SECONDS : WORKER_BLOCKED_CACHE_TTL_SECONDS)
-        : (cfg ? cfg.WORKER_CACHE_TTL_SECONDS         : WORKER_CACHE_TTL_SECONDS),
-      cfg ? cfg.MIN_CACHE_TTL_FLOOR : MIN_CACHE_TTL_FLOOR
-    );
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", `public, max-age=${wTtl}`);
     headers.set("X-Worker-Cache-TTL", String(wTtl));
@@ -236,29 +248,20 @@ export function shouldRenewCache(response, cfg) {
   return remaining < totalTtl * renewPercent / 100;
 }
 
-// Remaining client TTL, in seconds: the budget recorded at build time
-// (X-Client-Cache-TTL) minus the entry's age in the edge cache
-// (X-Cache-Inserted-At, absent on a fresh response). Without the subtraction a
-// nearly expired entry would hand out a full-length TTL, letting total
-// staleness reach the worker TTL plus the client TTL.
-//
-// Returns null when no budget is recorded, meaning "leave the body alone".
-export function remainingClientTtl(headers, cfg) {
-  // Values come from headers or bare Number(env.X) config, so each is coerced:
-  // a NaN reaching setTtlWire is written to the wire as TTL=0, which silently
-  // reinstates the "never cache" behaviour this function exists to prevent.
-  const budget = Number(headers.get("x-client-cache-ttl"));
-  if (!Number.isFinite(budget) || budget <= 0) return null;
-
-  const floor = Number(cfg?.MIN_CACHE_TTL_FLOOR);
-  const safeFloor = Number.isFinite(floor) && floor > 0 ? floor : 0;
-
+/**
+ * Seconds a cached entry has left (X-Worker-Cache-TTL minus its age), at
+ * least 1, or null for a response that did not come from the edge cache. A
+ * client is never given a record TTL above it.
+ *
+ * @param {Headers} headers
+ * @returns {number|null}
+ */
+export function cacheTimeLeft(headers) {
   const insertedAt = Number(headers.get("x-cache-inserted-at"));
-  if (!Number.isFinite(insertedAt) || insertedAt <= 0) return budget;
-
-  const age = Math.floor(Date.now() / 1000) - insertedAt;
-  if (age <= 0) return budget;
-  return Math.max(safeFloor, budget - age);
+  const total = Number(headers.get("x-worker-cache-ttl"));
+  if (!Number.isFinite(insertedAt) || insertedAt <= 0 || !Number.isFinite(total) || total <= 0) return null;
+  const age = Math.max(0, Math.floor(Date.now() / 1000) - insertedAt);
+  return Math.max(1, total - age);
 }
 
 // Removes the bookkeeping headers putCache adds. They describe the edge cache,
@@ -267,27 +270,4 @@ export function remainingClientTtl(headers, cfg) {
 export function stripCacheBookkeeping(headers) {
   headers.delete("X-Cache-Inserted-At");
   headers.delete("X-Worker-Cache-TTL");
-}
-
-// Returns the effective client-side TTL, floored at MIN_CACHE_TTL_FLOOR.
-//
-// Normal answers are capped by the upstream record TTL, so a client is never
-// told to hold an answer longer than its origin considers valid.
-//
-// Blocked answers ignore that cap: a block is a policy verdict, not a property
-// of the record, and blocking upstreams return one with a short TTL. The worker
-// serves the verdict from its edge cache for WORKER_BLOCKED_CACHE_TTL_SECONDS
-// anyway, so re-asking sooner costs a round trip for identical bytes. See the
-// Cache TTLs section of README.md for the staleness trade-off.
-export function computeClientTtl(result, isBlocked, cfg) {
-  const floor = cfg ? cfg.MIN_CACHE_TTL_FLOOR : MIN_CACHE_TTL_FLOOR;
-
-  if (isBlocked) {
-    const b = cfg ? cfg.CLIENT_BLOCKED_CACHE_TTL_SECONDS : CLIENT_BLOCKED_CACHE_TTL_SECONDS;
-    return Math.max(b, floor);
-  }
-
-  const c = cfg ? cfg.CLIENT_CACHE_TTL_SECONDS : CLIENT_CACHE_TTL_SECONDS;
-  const dns = result.wire ? extractMinTtlWire(result.raw) : (result.json ? extractMinTtl(result.json) : null);
-  return Math.max(dns != null ? Math.min(c, dns) : c, floor);
 }

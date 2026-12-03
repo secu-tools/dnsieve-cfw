@@ -18,6 +18,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { handleRequest } from "../../src/handler.js";
 import { makeFakeCache, dispatch } from "../helpers/worker.js";
 import { buildDnsQuery, buildDnsResponse } from "../../src/dns.js";
+import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
 
 
 
@@ -35,9 +36,7 @@ function wirefetch() {
 }
 
 function jsonfetch() {
-  return vi.fn(async () => new Response(JSON.stringify(jsonOk), {
-    headers: { "Content-Type": "application/dns-json" },
-  }));
+  return vi.fn(async (u, i) => wireReplyResponse(jsonOk, sentQuery(u, i)));
 }
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -331,9 +330,7 @@ describe("RFC 8484 SS.4.2.1 - Cache-Control header", () => {
       Status: 0,
       Answer: [{ name: "short.example.", type: 1, TTL: 1, data: "1.2.3.4" }],
     };
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(shortTtlJson), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(shortTtlJson, sentQuery(u, i)));
     const req = new Request("https://w.example.com/dns-query?name=short.example&type=A");
     const { response } = await dispatch(req);
     const cc = response.headers.get("cache-control");

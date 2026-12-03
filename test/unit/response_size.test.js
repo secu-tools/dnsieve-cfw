@@ -13,7 +13,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { handleRequest } from "../../src/handler.js";
 import { makeFakeCache } from "../helpers/worker.js";
-import { buildDnsQuery, buildDnsResponse } from "../../src/dns.js";
+import { buildDnsQuery, buildDnsQueryWithDo, buildDnsResponse } from "../../src/dns.js";
 
 const ONE = JSON.stringify(["https://u1.example.com/dns-query"]);
 const DIAGNOSTIC = [
@@ -21,7 +21,7 @@ const DIAGNOSTIC = [
   "X-Client-Cache-TTL", "X-Profile-Id", "X-Worker-Version",
 ];
 
-async function send(env, ip = "1.2.3.4") {
+async function send(env, ip = "1.2.3.4", query = buildDnsQuery("a.example.com", 1, 0)) {
   globalThis.fetch = vi.fn(async () => new Response(
     buildDnsResponse("a.example.com", ip, 300),
     { headers: { "Content-Type": "application/dns-message" } }));
@@ -32,7 +32,7 @@ async function send(env, ip = "1.2.3.4") {
     return await handleRequest(new Request("https://w.example.com/dns-query", {
       method: "POST",
       headers: { "Content-Type": "application/dns-message" },
-      body: buildDnsQuery("a.example.com", 1, 0),
+      body: query,
     }), env, { waitUntil: () => {} });
   } finally {
     globalThis.caches = originalCaches;
@@ -70,7 +70,10 @@ describe("responses carry no diagnostic headers by default", () => {
   it("blocked answers keep their EDE record and TTL", async () => {
     // EDE is a protocol signal, not diagnostics, and a blocked answer is client
     // cached for a day, so its bytes are paid once rather than per query.
-    const resp = await send({ UPSTREAM_SERVERS: ONE, BLOCKING_MODE: "null" }, "0.0.0.0");
+    // An EDNS client: EDE travels in the OPT record, sent only to clients that
+    // sent one (RFC 6891 Section 7, RFC 8914 Section 2).
+    const resp = await send({ UPSTREAM_SERVERS: ONE, BLOCKING_MODE: "null" }, "0.0.0.0",
+      buildDnsQueryWithDo("a.example.com", 1, 0, false));
     const body = new Uint8Array(await resp.arrayBuffer());
     expect((body[10] << 8) | body[11]).toBeGreaterThanOrEqual(1); // ARCOUNT: OPT present
     expect(resp.headers.get("cache-control")).toMatch(/max-age=\d+/);

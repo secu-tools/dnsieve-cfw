@@ -7,6 +7,14 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { buildUpstreamUrl, queryUpstream } from "../../src/upstream.js";
 import { buildDnsQuery, buildDnsResponse } from "../../src/dns.js";
+import { toBase64url } from "../helpers/base64url.js";
+import { wireReplyResponse, sentQuery, describeQuery } from "../helpers/wire.js";
+
+// Wire GET request URL for a well-formed query. Upstream replies are checked
+// against the question asked, so a mock reply must answer this same question.
+function wireGetUrl(name, qtype = 1) {
+  return new URL(`https://worker.example.com/dns-query?dns=${toBase64url(buildDnsQuery(name, qtype))}`);
+}
 
 function makeJsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -43,7 +51,7 @@ describe("buildUpstreamUrl", () => {
 });
 
 // ---------------------------------------------------------------------------
-// queryUpstream - JSON mode
+// queryUpstream - JSON clients (asked upstream over wire, replies converted)
 // ---------------------------------------------------------------------------
 
 describe("queryUpstream - JSON mode", () => {
@@ -54,7 +62,7 @@ describe("queryUpstream - JSON mode", () => {
       Status: 0,
       Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }],
     };
-    globalThis.fetch = vi.fn(async () => makeJsonResponse(json));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(json, sentQuery(u, i)));
 
     const result = await queryUpstream(
       0,
@@ -70,16 +78,18 @@ describe("queryUpstream - JSON mode", () => {
     expect(result.wire).toBe(false);
     expect(result.json.Status).toBe(0);
 
+    // Asked over wire format (RFC 8484 POST), whatever the client's format.
     const [calledUrl, opts] = globalThis.fetch.mock.calls[0];
-    expect(calledUrl).toContain("name=example.com");
-    expect(calledUrl).toContain("type=A");
-    expect(opts.method).toBe("GET");
-    expect(opts.headers.Accept).toBe("application/dns-json");
+    expect(calledUrl).toBe(upstreamUrl);
+    expect(opts.method).toBe("POST");
+    expect(opts.headers.Accept).toBe("application/dns-message");
+    expect(opts.headers["Content-Type"]).toBe("application/dns-message");
+    expect(describeQuery(opts.body)).toMatchObject({ name: "example.com", qtype: 1, cd: false, rd: true });
   });
 
-  it("adds default name='.' when upstream JSON URL has no name query", async () => {
+  it("asks for the root when the client gave no name", async () => {
     const json = { Status: 0, Answer: [{ name: ".", type: 1, TTL: 60, data: "1.1.1.1" }] };
-    globalThis.fetch = vi.fn(async () => makeJsonResponse(json));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(json, sentQuery(u, i)));
 
     const result = await queryUpstream(
       0,
@@ -92,14 +102,12 @@ describe("queryUpstream - JSON mode", () => {
 
     expect(result.ok).toBe(true);
 
-    const [calledUrl] = globalThis.fetch.mock.calls[0];
-    expect(calledUrl).toContain("name=.");
-    expect(calledUrl).toContain("type=A");
+    expect(describeQuery(sentQuery(...globalThis.fetch.mock.calls[0]))).toMatchObject({ name: ".", qtype: 1 });
   });
 
-  it("does not forward unknown params (e.g. edns_client_subnet) to upstream", async () => {
+  it("sends none of the client's other params upstream (e.g. edns_client_subnet)", async () => {
     const json = { Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }] };
-    globalThis.fetch = vi.fn(async () => makeJsonResponse(json));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(json, sentQuery(u, i)));
 
     await queryUpstream(
       0,
@@ -110,16 +118,15 @@ describe("queryUpstream - JSON mode", () => {
       true
     );
 
-    const [calledUrl] = globalThis.fetch.mock.calls[0];
-    expect(calledUrl).toContain("name=example.com");
-    expect(calledUrl).toContain("type=A");
-    expect(calledUrl).not.toContain("edns_client_subnet");
-    expect(calledUrl).not.toContain("extra");
+    const [calledUrl, opts] = globalThis.fetch.mock.calls[0];
+    expect(calledUrl).toBe(upstreamUrl);
+    expect(describeQuery(opts.body)).toMatchObject({ name: "example.com", qtype: 1, ecs: null });
+    expect(new TextDecoder().decode(opts.body)).not.toContain("leak");
   });
 
-  it("forwards allowed DoH JSON params (ct, do, cd) to upstream", async () => {
+  it("carries ?cd= as the CD bit and nothing in the URL", async () => {
     const json = { Status: 0, Answer: [] };
-    globalThis.fetch = vi.fn(async () => makeJsonResponse(json));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(json, sentQuery(u, i)));
 
     await queryUpstream(
       0,
@@ -130,12 +137,9 @@ describe("queryUpstream - JSON mode", () => {
       true
     );
 
-    const [calledUrl] = globalThis.fetch.mock.calls[0];
-    expect(calledUrl).toContain("name=example.com");
-    expect(calledUrl).toContain("type=A");
-    expect(calledUrl).toContain("ct=");
-    expect(calledUrl).toContain("do=1");
-    expect(calledUrl).toContain("cd=1");
+    const [calledUrl, opts] = globalThis.fetch.mock.calls[0];
+    expect(calledUrl).toBe(upstreamUrl);
+    expect(describeQuery(opts.body)).toMatchObject({ name: "example.com", qtype: 1, cd: true });
   });
 
   it("marks 0.0.0.0 JSON response as blocked", async () => {
@@ -143,7 +147,7 @@ describe("queryUpstream - JSON mode", () => {
       Status: 0,
       Answer: [{ name: "blocked.example.", type: 1, TTL: 300, data: "0.0.0.0" }],
     };
-    globalThis.fetch = vi.fn(async () => makeJsonResponse(blocked));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(blocked, sentQuery(u, i)));
 
     const result = await queryUpstream(
       1,
@@ -160,7 +164,7 @@ describe("queryUpstream - JSON mode", () => {
   });
 
   it("treats SERVFAIL JSON response as failed upstream", async () => {
-    globalThis.fetch = vi.fn(async () => makeJsonResponse({ Status: 2 }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({ Status: 2 }, sentQuery(u, i)));
 
     const result = await queryUpstream(
       0,
@@ -174,8 +178,8 @@ describe("queryUpstream - JSON mode", () => {
     expect(result).toEqual({ index: 0, ok: false });
   });
 
-  it("treats REFUSED JSON response (Status 5) as failed upstream", async () => {
-    globalThis.fetch = vi.fn(async () => makeJsonResponse({ Status: 5 }));
+  it("treats a REFUSED JSON response (Status 5) as a block under the default signals", async () => {
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({ Status: 5 }, sentQuery(u, i)));
 
     const result = await queryUpstream(
       0,
@@ -186,7 +190,7 @@ describe("queryUpstream - JSON mode", () => {
       true
     );
 
-    expect(result).toEqual({ index: 0, ok: false });
+    expect(result).toMatchObject({ index: 0, ok: true, blocked: true, signal: "refused" });
   });
 
   it("returns ok=false for non-2xx upstream response", async () => {
@@ -334,7 +338,7 @@ describe("queryUpstream - wire mode", () => {
       0,
       upstreamUrl,
       "GET",
-      new URL("https://worker.example.com/dns-query?dns=AAABBB"),
+      wireGetUrl("example.com"),
       null,
       false
     );
@@ -353,7 +357,7 @@ describe("queryUpstream - wire mode", () => {
       0,
       upstreamUrl,
       "GET",
-      new URL("https://worker.example.com/dns-query?dns=AAABBB"),
+      wireGetUrl("example.com"),
       null,
       true
     );
@@ -437,7 +441,12 @@ describe("queryUpstream - wire mode", () => {
     expect(opts.method).toBe("POST");
     expect(opts.headers.Accept).toBe("application/dns-message");
     expect(opts.headers["Content-Type"]).toBe("application/dns-message");
-    expect(opts.body).toBe(query);
+    // RFC 8484 SS.4.1: forwarded with a zeroed DNS ID, from a copy so the
+    // caller's bytes keep the client's ID.
+    const expected = query.slice();
+    expected[0] = 0; expected[1] = 0;
+    expect(opts.body).toEqual(expected);
+    expect(query[0]).toBe(0x99);
   });
 });
 
@@ -458,7 +467,7 @@ describe("queryUpstream - wire block detection", () => {
 
     const result = await queryUpstream(
       0, upstreamUrl, "GET",
-      new URL("https://worker.example.com/dns-query?dns=AAABBB"),
+      wireGetUrl("blocked.example"),
       null, false
     );
 
@@ -475,7 +484,7 @@ describe("queryUpstream - wire block detection", () => {
 
     const result = await queryUpstream(
       0, upstreamUrl, "GET",
-      new URL("https://worker.example.com/dns-query?dns=AAABBB"),
+      wireGetUrl("gone.example"),
       null, false
     );
 
@@ -508,7 +517,7 @@ describe("queryUpstream - wire block detection", () => {
 
     const result = await queryUpstream(
       1, upstreamUrl, "GET",
-      new URL("https://worker.example.com/dns-query?dns=AAABBB"),
+      wireGetUrl("example.com"),
       null, false
     );
 
@@ -527,9 +536,7 @@ describe("queryUpstream - JSON block detection", () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
   it("marks NXDOMAIN without Authority as blocked in JSON mode", async () => {
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ Status: 3 }), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({ Status: 3 }, sentQuery(u, i)));
 
     const result = await queryUpstream(
       0, upstreamUrl, "GET",
@@ -546,9 +553,7 @@ describe("queryUpstream - JSON block detection", () => {
       Status: 3,
       Authority: [{ type: 6, name: "example.com.", TTL: 900 }],
     };
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(json), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(json, sentQuery(u, i)));
 
     const result = await queryUpstream(
       0, upstreamUrl, "GET",
@@ -565,9 +570,7 @@ describe("queryUpstream - JSON block detection", () => {
       Status: 0,
       Answer: [{ name: "blocked.example.", type: 28, TTL: 86400, data: "::" }],
     };
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(json), {
-      headers: { "Content-Type": "application/dns-json" },
-    }));
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(json, sentQuery(u, i)));
 
     const result = await queryUpstream(
       0, upstreamUrl, "GET",
@@ -745,7 +748,7 @@ describe("queryUpstream - EDNS OPT stripping", () => {
 
     const result = await queryUpstream(
       0, upstreamUrl, "GET",
-      new URL("https://worker.example.com/dns-query?dns=AAABBB"),
+      wireGetUrl("example.com"),
       null, false, stripCfg
     );
 

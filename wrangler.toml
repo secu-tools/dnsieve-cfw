@@ -18,9 +18,9 @@ GENERAL_PROFILE_ID               = "000000"
 MIN_WAIT_MS                      = "200"
 UPSTREAM_TIMEOUT_MS              = "1500"
 MIN_CACHE_TTL_FLOOR              = "600"
+MIN_NEGATIVE_TTL                 = "600"
 WORKER_CACHE_TTL_SECONDS         = "1800"
 WORKER_BLOCKED_CACHE_TTL_SECONDS = "86400"
-CLIENT_CACHE_TTL_SECONDS         = "1800"
 CLIENT_BLOCKED_CACHE_TTL_SECONDS = "86400"
 UPSTREAM_SERVERS                 = '["https://dns.quad9.net/dns-query","https://security.cloudflare-dns.com/dns-query"]'
 MAX_DNS_MESSAGE_SIZE             = "65535"
@@ -31,10 +31,11 @@ DEBUG                            = "false"
 # Modes are documented in src/config.js and the Privacy section of README.md.
 # ---------------------------------------------------------------------------
 PRIVACY_ECS_MODE                 = "strip"   # "strip", "forward", or "substitute"
-PRIVACY_ECS_SUBNET               = ""        # Required for substitute mode, e.g. "203.0.113.0/24"
+PRIVACY_ECS_SUBNET               = ""        # Required for substitute mode: your network's public /24 or /56, e.g. "1.2.3.0/24"
 PRIVACY_COOKIES_MODE             = "reoriginate"  # "strip" or "reoriginate"
 PRIVACY_NSID_MODE                = "strip"   # "strip", "forward", or "substitute"
 PRIVACY_NSID_VALUE               = ""        # Required for substitute mode, e.g. "dnsieve-cfw-01"
+PRIVACY_UPSTREAM_PADDING         = "true"    # "true" or "false"
 
 # ---------------------------------------------------------------------------
 # Blocking - how the proxy responds to blocked domains

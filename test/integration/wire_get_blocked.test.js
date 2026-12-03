@@ -14,12 +14,14 @@ import { handleRequest } from "../../src/handler.js";
 import { makeFakeCache, dispatch } from "../helpers/worker.js";
 import {
   buildDnsQuery,
+  buildDnsQueryWithDo,
   buildDnsResponse,
   buildBlockedResponse,
   wireToJson,
-  inspectWireResponse,
   hasDoBit,
 } from "../../src/dns.js";
+import { inspectWireResponse } from "../../src/signals.js";
+import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
 
 // ---------------------------------------------------------------------------
 // Shared helpers (mirror worker.test.js pattern)
@@ -124,7 +126,10 @@ describe("Wire GET blocked - null mode produces local 0.0.0.0 response", () => {
   });
 
   it("AAAA query: response has NOERROR + AAAA=::", async () => {
+    // An A-shaped block reply whose question is turned into AAAA: upstream
+    // replies must answer the question that was asked.
     const blockedAaaa = buildDnsResponse("blocked.example.com.", "0.0.0.0", 0);
+    blockedAaaa[buildDnsQuery("blocked.example.com", 28).length - 3] = 28;
     globalThis.fetch = vi.fn(async () =>
       new Response(blockedAaaa, { headers: { "Content-Type": "application/dns-message" } })
     );
@@ -199,7 +204,7 @@ describe("Wire GET blocked - refused mode", () => {
 describe("Wire GET blocked - EDE is included in wire response", () => {
   it("blocked wire GET response has ARCOUNT >= 1 (OPT with EDE)", async () => {
     globalThis.fetch = makeBlockedWireFetch("blocked.example.com");
-    const query = buildDnsQuery("blocked.example.com", 1);
+    const query = buildDnsQueryWithDo("blocked.example.com", 1, 0, false); // EDNS client: EDE needs an OPT (RFC 8914)
     const req = new Request(`https://w.example.com/dns-query?dns=${toBase64url(query)}`);
     const { response } = await dispatch(req, { env: { BLOCKING_MODE: "null" } });
 
@@ -252,12 +257,11 @@ describe("RFC 6891 - DO bit cleared in wire response for non-DO clients", () => 
 describe("RFC 4035 S.3.1.6 - CD flag propagation in JSON blocked responses", () => {
   it("JSON blocked response has CD=false when ?cd= is absent", async () => {
     // Return a blocked-looking JSON response from the upstream
-    globalThis.fetch = vi.fn(async () =>
-      new Response(JSON.stringify({
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({
         Status: 0, TC: false, RD: true, RA: true, AD: false, CD: false,
         Question: [{ name: "blocked.example.com.", type: 1 }],
         Answer: [{ name: "blocked.example.com.", type: 1, TTL: 0, data: "0.0.0.0" }],
-      }), { headers: { "Content-Type": "application/dns-json" } })
+      }, sentQuery(u, i))
     );
     const req = new Request("https://w.example.com/dns-query?name=blocked.example.com&type=A");
     const { response } = await dispatch(req, { env: { BLOCKING_MODE: "null" } });
@@ -266,12 +270,11 @@ describe("RFC 4035 S.3.1.6 - CD flag propagation in JSON blocked responses", () 
   });
 
   it("JSON blocked response has CD=true when ?cd=1 is set", async () => {
-    globalThis.fetch = vi.fn(async () =>
-      new Response(JSON.stringify({
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({
         Status: 0, TC: false, RD: true, RA: true, AD: false, CD: false,
         Question: [{ name: "blocked.example.com.", type: 1 }],
         Answer: [{ name: "blocked.example.com.", type: 1, TTL: 0, data: "0.0.0.0" }],
-      }), { headers: { "Content-Type": "application/dns-json" } })
+      }, sentQuery(u, i))
     );
     const req = new Request("https://w.example.com/dns-query?name=blocked.example.com&type=A&cd=1");
     const { response } = await dispatch(req, { env: { BLOCKING_MODE: "null" } });
@@ -280,11 +283,10 @@ describe("RFC 4035 S.3.1.6 - CD flag propagation in JSON blocked responses", () 
   });
 
   it("JSON blocked nxdomain response mirrors CD=true from ?cd=1", async () => {
-    globalThis.fetch = vi.fn(async () =>
-      new Response(JSON.stringify({
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({
         Status: 3, TC: false, RD: true, RA: true, AD: false, CD: false,
         Question: [{ name: "blocked.example.com.", type: 1 }],
-      }), { headers: { "Content-Type": "application/dns-json" } })
+      }, sentQuery(u, i))
     );
     const req = new Request("https://w.example.com/dns-query?name=blocked.example.com&type=A&cd=1");
     const { response } = await dispatch(req, { env: { BLOCKING_MODE: "nxdomain" } });

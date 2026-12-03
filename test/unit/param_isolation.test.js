@@ -9,23 +9,25 @@
 
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { makeFakeCache, dispatch } from "../helpers/worker.js";
+import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
+import { extractQueryNameType } from "../../src/dns.js";
 
 const TWO_UPSTREAMS = JSON.stringify([
   "https://u1.example.com/dns-query",
   "https://u2.example.com/dns-query",
 ]);
 
-// Answers whatever name it was actually asked for.
+// Answers whatever name it was actually asked for, recording the name and CD
+// bit of each wire query it receives.
 function honestJsonUpstream(seen) {
-  return vi.fn(async (u) => {
-    const href = u.toString();
-    seen.push(href);
-    const name = new URL(href).searchParams.get("name");
-    return new Response(JSON.stringify({
+  return vi.fn(async (u, init) => {
+    const query = sentQuery(u, init);
+    const name = extractQueryNameType(query).name.replace(/\.$/, "");
+    seen.push({ name, cd: !!(query[3] & 0x10) });
+    return wireReplyResponse({
       Status: 0,
-      Question: [{ name: `${name}.`, type: 1 }],
       Answer: [{ name: `${name}.`, type: 1, TTL: 300, data: name === "attacker.example" ? "6.6.6.6" : "1.1.1.1" }],
-    }), { headers: { "Content-Type": "application/dns-json" } });
+    }, query);
   });
 }
 
@@ -44,7 +46,7 @@ describe("duplicate query parameters cannot poison another name's cache entry", 
       cache, env: { UPSTREAM_SERVERS: TWO_UPSTREAMS },
     });
 
-    const forwarded = new URL(seen[0]).searchParams.get("name");
+    const forwarded = seen[0].name;
     const key = [...cache.store.keys()][0];
     expect(forwarded).toBe("victim.example");
     expect(key).toContain("victim.example");
@@ -75,11 +77,11 @@ describe("duplicate query parameters cannot poison another name's cache entry", 
       cache, env: { UPSTREAM_SERVERS: TWO_UPSTREAMS },
     });
 
-    const forwardedCd = new URL(seen[0]).searchParams.get("cd");
+    const forwardedCd = seen[0].cd;
     const key = [...cache.store.keys()][0];
     // The key carries no CD variant, so the upstream query must not have cd=1.
     expect(key).not.toContain("c1");
-    expect(forwardedCd).not.toBe("1");
+    expect(forwardedCd).toBe(false);
   });
 });
 
@@ -89,7 +91,7 @@ describe("blocked responses do not disclose the upstream URL path", () => {
   // secret, and the RFC 8914 EDE extra-text field goes to every client that
   // trips a block.
   it("names the upstream by host only", async () => {
-    const { buildDnsQuery, buildDnsResponse } = await import("../../src/dns.js");
+    const { buildDnsQueryWithDo, buildDnsResponse } = await import("../../src/dns.js");
     globalThis.fetch = vi.fn(async () => new Response(
       buildDnsResponse("ads.example.com", "0.0.0.0", 60),
       { headers: { "Content-Type": "application/dns-message" } }));
@@ -97,7 +99,7 @@ describe("blocked responses do not disclose the upstream URL path", () => {
     const { response } = await dispatch(new Request("https://w.example.com/dns-query", {
       method: "POST",
       headers: { "Content-Type": "application/dns-message" },
-      body: buildDnsQuery("ads.example.com", 1, 0),
+      body: buildDnsQueryWithDo("ads.example.com", 1, 0, false), // EDNS client: EDE needs an OPT
     }), {
       cache: makeFakeCache(),
       env: {
@@ -119,22 +121,12 @@ describe("wire and JSON clients never receive each other's body format", () => {
   // entry lifetime. An OS-level DoH profile is a wire client, so a single JSON
   // GET for the same name would break it until the TTL expired.
   const ONE = JSON.stringify(["https://u1.example.com/dns-query"]);
-  // Answers in whatever format the request asked for, as a conforming DoH
-  // endpoint does.
-  const formatAwareUpstream = async () => {
-    const { buildDnsResponse } = await import("../../src/dns.js");
-    return vi.fn(async (u) => {
-      const wantsJson = u.toString().includes("name=");
-      return wantsJson
-        ? new Response(JSON.stringify({
-            Status: 0,
-            Question: [{ name: "example.com.", type: 1 }],
-            Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }],
-          }), { headers: { "Content-Type": "application/dns-json" } })
-        : new Response(buildDnsResponse("example.com", "1.2.3.4", 300),
-            { headers: { "Content-Type": "application/dns-message" } });
-    });
-  };
+  // Upstreams are always asked over wire format, whatever the client's format.
+  const formatAwareUpstream = async () =>
+    vi.fn(async (u, init) => wireReplyResponse({
+      Status: 0,
+      Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }],
+    }, sentQuery(u, init)));
 
   it("a wire POST after a JSON GET still gets wire format", async () => {
     globalThis.fetch = await formatAwareUpstream();
@@ -180,8 +172,9 @@ describe("wire and JSON clients never receive each other's body format", () => {
 });
 
 describe("CD is recognised in every spelling the upstream accepts", () => {
-  // upstream.js forwards ?cd verbatim. If the key only recognises "1", then
-  // ?cd=true reaches the upstream with DNSSEC validation disabled while the
+  // jsonQuery turns every spelling below into the CD bit of the upstream
+  // query. If the key only recognised "1", then ?cd=true would reach the
+  // upstream with DNSSEC validation disabled while the
   // answer is keyed as a standard query -- the partition queryFlagsVariant
   // exists to enforce is bypassed.
   it.each(["1", "true", "TRUE", "t", "yes"])("?cd=%s partitions the cache key", async (v) => {

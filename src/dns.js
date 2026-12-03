@@ -18,6 +18,8 @@
 //   - RFC 8914  (EDE EDNS option, pass-through and generation)
 //   - RFC 9460  (SVCB / HTTPS records)
 
+import { formatPrefix, isForwardableEcsPrefix, makePrefix, parsePrefix } from "./ip.js";
+
 // Pre-computed hex lookup table - avoids per-byte toString calls in hot paths
 export const HEX_TABLE = new Array(256);
 for (let i = 0; i < 256; i++) HEX_TABLE[i] = i.toString(16).padStart(2, "0");
@@ -65,83 +67,6 @@ export function stripBase64Padding(b64) {
   return end === b64.length ? b64 : b64.substring(0, end);
 }
 
-// Returns true for responses classified as blocked or NXDOMAIN-without-SOA.
-//
-// Block detection rules (per official Quad9 documentation):
-//   - Status 3 (NXDOMAIN) with no Authority section -> resolver block
-//   - A record with data 0.0.0.0 -> block
-//   - AAAA record with data :: or ::0 -> block
-export function isBlockedOrNxdomain(json) {
-  if (json.Status === 3) {
-    // NXDOMAIN + no Authority = block; NXDOMAIN + Authority (SOA) = genuine missing domain
-    return !Array.isArray(json.Authority) || json.Authority.length === 0;
-  }
-  const ans = json.Answer;
-  if (Array.isArray(ans)) {
-    for (let i = 0; i < ans.length; i++) {
-      const d = ans[i].data;
-      if (d === "0.0.0.0" || d === "::" || d === "::0") return true;
-    }
-  }
-  return false;
-}
-
-export function isServerFailure(json) {
-  return json.Status === 2 || json.Status === 5;
-}
-
-/**
- * Inspect a DNS wire response for SERVFAIL and blocked status in a single pass.
- *
- * NXDOMAIN (rcode=3) disambiguation per Quad9 documentation:
- *   https://docs.quad9.net/FAQs/#identifying-a-quad9-block
- *
- *   NSCOUNT = 0 -> resolver-generated block (no SOA in authority section)
- *   NSCOUNT >= 1 -> genuine NXDOMAIN (authority section contains SOA)
- *
- * @param {Uint8Array} buf
- * @returns {{ blocked: boolean, servfail: boolean }}
- */
-export function inspectWireResponse(buf) {
-  if (buf.length < 4) return { blocked: false, servfail: false };
-  const flags = (buf[2] << 8) | buf[3];
-  const rcode = flags & 0x0f;
-  if (rcode === 2) return { blocked: false, servfail: true };
-  if (rcode === 5) return { blocked: false, servfail: true };
-  if (rcode === 3) {
-    const nscount = buf.length >= 10 ? (buf[8] << 8) | buf[9] : 0;
-    return { blocked: nscount === 0, servfail: false };
-  }
-
-  try {
-    const qdcount = (buf[4] << 8) | buf[5];
-    const ancount = (buf[6] << 8) | buf[7];
-    if (ancount === 0) return { blocked: false, servfail: false };
-
-    let off = 12;
-    for (let q = 0; q < qdcount; q++) { off = skipName(buf, off); off += 4; }
-
-    for (let a = 0; a < ancount; a++) {
-      off = skipName(buf, off);
-      if (off + 10 > buf.length) break;
-      const atype    = (buf[off] << 8) | buf[off + 1];
-      const rdlength = (buf[off + 8] << 8) | buf[off + 9];
-      off += 10;
-
-      if (atype === 1 && rdlength === 4) {
-        if (buf[off] === 0 && buf[off+1] === 0 && buf[off+2] === 0 && buf[off+3] === 0)
-          return { blocked: true, servfail: false };
-      } else if (atype === 28 && rdlength === 16) {
-        let z = true;
-        for (let i = 0; i < 16; i++) { if (buf[off + i] !== 0) { z = false; break; } }
-        if (z) return { blocked: true, servfail: false };
-      }
-      off += rdlength;
-    }
-  } catch {}
-  return { blocked: false, servfail: false };
-}
-
 // ---------------------------------------------------------------------------
 // Base32 Extended Hex (RFC 4648 Section 7) - used for NSEC3 hash display
 // ---------------------------------------------------------------------------
@@ -183,21 +108,30 @@ export function bytesToHex(bytes) {
   return out;
 }
 
+// The base64url alphabet (RFC 4648 Section 5), optionally followed by padding.
+const BASE64URL = /^[A-Za-z0-9_-]*(={1,2})?$/;
+
 /**
  * Decode a base64url string into bytes (RFC 4648 Section 5), as used by the
  * ?dns= parameter of RFC 8484 GET requests.
  *
- * Throws RangeError when the decoded length would exceed maxBytes -- checked
- * before the output is allocated, so an oversized payload is rejected without
- * reserving room for it. Invalid base64 throws whatever atob throws. Callers
- * distinguish the two to answer 413 vs 400.
+ * Throws RangeError when the decoded length would exceed maxBytes (checked
+ * before allocating) and TypeError for anything that is not base64url, so
+ * callers can answer 413 vs 400. Unpadded per RFC 8484 Section 6; complete
+ * "="/"==" padding is tolerated. "+", "/", whitespace and partial or excess
+ * padding are rejected (atob would accept them).
  *
  * @param {string} b64
  * @param {number} [maxBytes=Infinity]
  * @returns {Uint8Array}
  */
 export function base64urlToBytes(b64, maxBytes = Infinity) {
-  const clean = b64.replace(/-/g, "+").replace(/_/g, "/");
+  const m = BASE64URL.exec(b64);
+  if (!m || (m[1] && b64.length % 4 !== 0)) throw new TypeError("not base64url");
+  const body = m[1] ? b64.slice(0, -m[1].length) : b64;
+  // One character left over carries 6 bits, less than a byte: never valid.
+  if (body.length % 4 === 1) throw new TypeError("not base64url");
+  const clean = body.replace(/-/g, "+").replace(/_/g, "/");
   const bin = atob(clean + "=".repeat((4 - clean.length % 4) % 4));
   if (bin.length > maxBytes) throw new RangeError("base64url payload too large");
   const out = new Uint8Array(bin.length);
@@ -206,7 +140,7 @@ export function base64urlToBytes(b64, maxBytes = Infinity) {
 }
 
 /**
- * Read the header flags a cache key must partition on: opcode, RD and CD.
+ * Read a query's opcode, RD and CD header flags.
  * Returns null when the buffer is too short to contain them.
  *
  * @param {Uint8Array} buf
@@ -253,6 +187,25 @@ export function extractQueryNameType(buf) {
   } catch { return null; }
 }
 
+/**
+ * Lower-cases ASCII letters only. String.prototype.toLowerCase is
+ * Unicode-aware and maps U+212A KELVIN SIGN to ASCII "k", which would let a
+ * crafted name pass for another; DNS folds ASCII case and nothing else
+ * (RFC 4343 Section 3).
+ *
+ * @param {string} s
+ * @returns {string}
+ */
+export function asciiLower(s) {
+  return s.replace(/[A-Z]+/g, m => m.toLowerCase());
+}
+
+// ASCII-only case folding, the only folding DNS performs (RFC 4343 Section 3):
+// A-Z become a-z and every other octet is unchanged.
+function foldAscii(b) {
+  return b >= 0x41 && b <= 0x5a ? b | 0x20 : b;
+}
+
 // Canonical text of one label for a cache key. ASCII letters are lower-cased --
 // the only case folding DNS performs (RFC 4343 Section 3) -- other printable
 // ASCII is kept, "." and "\" are escaped, and every remaining octet is written
@@ -263,7 +216,7 @@ function keyLabel(bytes) {
   let s = "";
   for (let i = 0; i < bytes.length; i++) {
     const b = bytes[i];
-    if (b >= 0x41 && b <= 0x5a) s += String.fromCharCode(b | 0x20);
+    if (b >= 0x41 && b <= 0x5a) s += String.fromCharCode(foldAscii(b));
     else if (b === 0x2e || b === 0x5c) s += "\\" + String.fromCharCode(b);
     else if (b > 0x20 && b < 0x7f) s += String.fromCharCode(b);
     else s += "\\" + String(b).padStart(3, "0");
@@ -279,9 +232,11 @@ function keyLabel(bytes) {
  * describe: QDCOUNT=1, class IN, no compression in the name, no answer or
  * authority records, nothing in the additional section but OPT (which
  * processEdnsOutgoing replaces), and no header bits set beyond opcode, RD, CD
- * and AD (opcode/RD/CD partition the key; AD is moot as upstreams are always
- * asked with DO=1). Any other shape sends the upstream something the key does
- * not capture, so the caller must key it on its exact bytes instead.
+ * and AD (opcode and CD partition the key; RD is always 1 upstream, see
+ * upstreamQueryHeader, and AD is moot as upstreams are always asked with
+ * DO=1, RFC 6840 Section 5.8). Any other shape sends the
+ * upstream something the key does not capture, so the caller must key it on
+ * its exact bytes instead.
  *
  * The name keeps the raw label octets (see keyLabel): resolvers compare labels
  * octet by octet with ASCII-only case folding, so any wider folding -- Unicode
@@ -297,22 +252,15 @@ export function wireQueryKey(buf) {
   if ((buf[2] & 0x86) || (buf[3] & 0x4f)) return null;
   if (((buf[4] << 8) | buf[5]) !== 1 || buf[6] || buf[7] || buf[8] || buf[9]) return null;
 
+  let off = questionEnd(buf);
+  if (off < 0) return null;
+  const qtype = (buf[off - 4] << 8) | buf[off - 3];
+  if (((buf[off - 2] << 8) | buf[off - 1]) !== 1) return null; // QCLASS IN
+
   const labels = [];
-  let off = 12;
-  for (;;) {
-    if (off >= buf.length) return null;
-    const len = buf[off];
-    if (len === 0) break;
-    if (len > 63) return null; // compression pointer or reserved label type
-    if (off + 1 + len > buf.length) return null;
-    labels.push(keyLabel(buf.subarray(off + 1, off + 1 + len)));
-    off += 1 + len;
+  for (let p = 12; buf[p] !== 0; p += 1 + buf[p]) {
+    labels.push(keyLabel(buf.subarray(p + 1, p + 1 + buf[p])));
   }
-  off += 1;
-  if (off + 4 > buf.length) return null;
-  const qtype = (buf[off] << 8) | buf[off + 1];
-  if (((buf[off + 2] << 8) | buf[off + 3]) !== 1) return null; // QCLASS IN
-  off += 4;
 
   const arcount = (buf[10] << 8) | buf[11];
   for (let i = 0; i < arcount; i++) {
@@ -322,6 +270,175 @@ export function wireQueryKey(buf) {
     if (off > buf.length) return null;
   }
   return { name: labels.length ? labels.join(".") : ".", qtype };
+}
+
+// End offset of the question at offset 12 when it lies wholly inside buf and
+// its name is uncompressed, or -1 otherwise. A pointer or reserved label type
+// in the first name can only be bogus. The one walker for "a plain question":
+// the cache key (wireQueryKey), the local request checks (queryRejection) and
+// the reply check (sameQuestion) must all agree on it.
+function questionEnd(buf) {
+  let off = 12;
+  for (;;) {
+    if (off >= buf.length) return -1;
+    const len = buf[off];
+    if (len === 0) break;
+    if (len > 63) return -1; // compression pointer or reserved label type
+    off += 1 + len;
+  }
+  off += 5; // root label + QTYPE + QCLASS
+  return off <= buf.length ? off : -1;
+}
+
+/**
+ * True when resp answers the question query asked: both carry exactly one
+ * question, with the same name (ASCII case-insensitive, RFC 4343), QTYPE and
+ * QCLASS. An upstream reply that fails this would otherwise be cached under
+ * the query's key and served to everyone who asks the original question.
+ *
+ * @param {Uint8Array} query
+ * @param {Uint8Array} resp
+ * @returns {boolean}
+ */
+export function sameQuestion(query, resp) {
+  if (!query || !resp || query.length < 12 || resp.length < 12) return false;
+  if (((query[4] << 8) | query[5]) !== 1 || ((resp[4] << 8) | resp[5]) !== 1) return false;
+  const end = questionEnd(query);
+  if (end < 0 || questionEnd(resp) !== end) return false;
+  // Equal end offsets alone do not align the labels, so the length octets are
+  // compared too; folding leaves them (and every non-letter) unchanged.
+  for (let i = 12; i < end; i++) {
+    if (foldAscii(query[i]) !== foldAscii(resp[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * The rcode to answer a wire query with locally, without asking an upstream,
+ * or null for a query that is forwarded. Checked in this order:
+ *   - NOTIMP (4) for an opcode other than QUERY (RFC 8906 S3.1.4).
+ *   - FORMERR (1) unless there is exactly one well-formed question (RFC 9619).
+ *   - FORMERR (1) when the records after the question cannot be read
+ *     (recordsReadable).
+ *   - FORMERR (1) for more than one OPT record (RFC 6891 S6.1.1) or one not
+ *     owned by the root (S6.1.2).
+ *   - BADVERS (16) for an EDNS version above 0 (RFC 6891 S6.1.3); its options
+ *     are not judged.
+ *   - FORMERR (1) for a malformed ECS option (ecsOptionPrefix), in every
+ *     PRIVACY_ECS_MODE.
+ * The reply carries an OPT record when the query has one (restampReply).
+ *
+ * @param {Uint8Array} buf - Client query (at least a 12-byte header)
+ * @returns {number|null}
+ */
+export function queryRejection(buf) {
+  if (extractHeaderFlags(buf).opcode !== 0) return 4;
+  if (((buf[4] << 8) | buf[5]) !== 1) return 1;
+  const end = questionEnd(buf);
+  if (end < 0 || !recordsReadable(buf, end)) return 1;
+  if (optRecordCount(buf) > 1) return 1;
+  const opt = parseOpt(buf);
+  if (!opt) return null;
+  if (!isRootName(buf, opt.rrStart)) return 1;
+  if (opt.version !== 0) return 16;
+  if (opt.options.some(o => o.code === 8 && !ecsOptionPrefix(o.data))) return 1;
+  return null;
+}
+
+// End offset of the (possibly compressed) name at off, or -1 when it cannot be
+// read: a label or pointer past the end, a reserved label type (0x40, 0x80;
+// RFC 6891 Section 5 retired 0x40), a pointer that does not lead back to an
+// earlier offset (RFC 1035 Section 4.1.4 points at a prior occurrence), or a
+// name longer than 255 octets (RFC 1035 Section 3.1), which also ends a
+// pointer loop.
+function nameEnd(buf, off) {
+  let end = -1;
+  let length = 1; // the root label
+  for (;;) {
+    if (off >= buf.length) return -1;
+    const len = buf[off];
+    if (len === 0) return end < 0 ? off + 1 : end;
+    if ((len & 0xc0) === 0xc0) {
+      if (off + 1 >= buf.length) return -1;
+      const target = ((len & 0x3f) << 8) | buf[off + 1];
+      if (target >= off) return -1;
+      if (end < 0) end = off + 2;
+      off = target;
+      continue;
+    }
+    if (len > 63) return -1;
+    length += 1 + len;
+    if (length > 255) return -1;
+    off += 1 + len;
+  }
+}
+
+// Whether the name at off, read by nameEnd before, is the root: a 0 octet,
+// or pointers ending at one. nameEnd has already checked that every pointer
+// leads back to an earlier offset, so the walk ends.
+function isRootName(buf, off) {
+  while ((buf[off] & 0xc0) === 0xc0) off = ((buf[off] & 0x3f) << 8) | buf[off + 1];
+  return buf[off] === 0;
+}
+
+// RDLENGTHs other than 0 (an empty RDATA, as in UPDATE) that a type with a
+// fixed-size RDATA cannot have.
+const FIXED_RDLENGTH = new Map([[1, 4], [28, 16]]); // A, AAAA
+
+/**
+ * Whether every record a query declares after its question can be read, and
+ * nothing follows the last one. RFC 1035 Section 4.1.1 answers a query that
+ * cannot be interpreted with FORMERR. Checked: each owner name (nameEnd), the
+ * 10-octet record header and RDATA lying inside the message, an A or AAAA
+ * RDATA of the address's size, and each EDNS option framed inside its OPT
+ * record (RFC 6891 Section 6.1.2). The RDATA of other types is not inspected.
+ *
+ * @param {Uint8Array} buf - Client query
+ * @param {number} off - Offset just past the question
+ * @returns {boolean}
+ */
+export function recordsReadable(buf, off) {
+  const count = ((buf[6] << 8) | buf[7]) + ((buf[8] << 8) | buf[9]) + ((buf[10] << 8) | buf[11]);
+  for (let i = 0; i < count; i++) {
+    off = nameEnd(buf, off);
+    if (off < 0 || off + 10 > buf.length) return false;
+    const type = (buf[off] << 8) | buf[off + 1];
+    const rdlength = (buf[off + 8] << 8) | buf[off + 9];
+    const end = off + 10 + rdlength;
+    if (end > buf.length) return false;
+    const fixed = FIXED_RDLENGTH.get(type);
+    if (fixed !== undefined && rdlength !== 0 && rdlength !== fixed) return false;
+    if (type === 41) {
+      let o = off + 10;
+      while (o < end) {
+        if (o + 4 > end) return false;
+        o += 4 + ((buf[o + 2] << 8) | buf[o + 3]);
+      }
+      if (o !== end) return false;
+    }
+    off = end;
+  }
+  return off === buf.length;
+}
+
+// The number of OPT records (TYPE 41) in any section of a wire message,
+// counted until a record cannot be walked; the question and section checks
+// deal with a message that is cut short.
+function optRecordCount(buf) {
+  const total = ((buf[6] << 8) | buf[7]) + ((buf[8] << 8) | buf[9]) + ((buf[10] << 8) | buf[11]);
+  if (total === 0) return 0;
+  let count = 0;
+  try {
+    let off = 12;
+    for (let q = 0; q < ((buf[4] << 8) | buf[5]); q++) off = skipName(buf, off) + 4;
+    for (let i = 0; i < total; i++) {
+      off = skipName(buf, off);
+      if (off + 10 > buf.length) break;
+      if (((buf[off] << 8) | buf[off + 1]) === 41) count++;
+      off += 10 + ((buf[off + 8] << 8) | buf[off + 9]);
+    }
+  } catch { /* count what was walked */ }
+  return count;
 }
 
 // ---------------------------------------------------------------------------
@@ -337,9 +454,11 @@ export function wireQueryKey(buf) {
  *   rrEnd    {number}  byte offset immediately after the OPT RR
  *   off      {number}  byte offset of the TYPE field within the OPT RR
  *   doBit    {boolean} whether the DNSSEC OK bit is set
+ *   extRcode {number}  upper 8 bits of the extended RCODE (RFC 6891 S6.1.3)
+ *   version  {number}  EDNS version
  *   options  {Array}   parsed EDNS options: [{code: number, data: Uint8Array}]
  */
-function parseOpt(buf) {
+export function parseOpt(buf) {
   if (buf.length < 12) return null;
   const qdcount = (buf[4] << 8) | buf[5];
   const ancount = (buf[6] << 8) | buf[7];
@@ -386,7 +505,8 @@ function parseOpt(buf) {
           options.push({ code, data: buf.subarray(optOff + 4, optOff + 4 + len) });
           optOff += 4 + len;
         }
-        return { rrStart, rrEnd, off, doBit, options };
+        // off+4 = extended RCODE, off+5 = EDNS VERSION (the OPT TTL field)
+        return { rrStart, rrEnd, off, doBit, extRcode: buf[off + 4], version: buf[off + 5], options };
       }
       off = rrEnd;
     }
@@ -411,15 +531,18 @@ function buildOptRdata(options) {
   return out;
 }
 
-/** Build a complete OPT RR (root label + fixed header + RDATA). */
-function buildOptRecord(doBit, options) {
+/**
+ * Build a complete OPT RR (root label + fixed header + RDATA). extRcode is the
+ * upper 8 bits of a 12-bit RCODE, e.g. 1 for BADVERS (16).
+ */
+function buildOptRecord(doBit, options, extRcode = 0) {
   const rdata = buildOptRdata(options);
   const rec = new Uint8Array(11 + rdata.length);
   let w = 0;
   rec[w++] = 0x00;              // root name
   rec[w++] = 0x00; rec[w++] = 0x29; // TYPE = OPT (41)
   rec[w++] = 0x10; rec[w++] = 0x00; // CLASS = 4096 (UDP payload hint)
-  rec[w++] = 0x00;              // extended RCODE = 0
+  rec[w++] = extRcode & 0xff;   // extended RCODE (upper 8 bits)
   rec[w++] = 0x00;              // EDNS VERSION = 0
   rec[w++] = doBit ? 0x80 : 0x00; rec[w++] = 0x00; // Z field (DO bit)
   rec[w++] = (rdata.length >> 8) & 0xff;
@@ -525,6 +648,10 @@ function appendOpt(buf, newOptRecord) {
   return out;
 }
 
+// The last subnet buildEcsOption parsed, and its option bytes.
+let lastEcsSubnet;
+let lastEcsData = null;
+
 /**
  * Build ECS (EDNS Client Subnet, RFC 7871) option RDATA bytes for a CIDR
  * string such as "203.0.113.0/24" (IPv4) or "2001:db8::/32" (IPv6).
@@ -534,60 +661,142 @@ function appendOpt(buf, newOptRecord) {
  * @returns {Uint8Array|null}
  */
 export function buildEcsOption(subnetStr) {
-  if (!subnetStr) return null;
-  try {
-    const slash = subnetStr.lastIndexOf("/");
-    if (slash === -1) return null;
-    const addrStr = subnetStr.substring(0, slash);
-    const prefix  = parseInt(subnetStr.substring(slash + 1), 10);
-    if (isNaN(prefix) || prefix < 0 || prefix > 128) return null;
+  // The substitute subnet is fixed per isolate: parse it once, not per upstream
+  // query.
+  if (subnetStr !== lastEcsSubnet) {
+    const prefix = parsePrefix(subnetStr);
+    lastEcsSubnet = subnetStr;
+    lastEcsData = prefix && ecsOptionData(prefix);
+  }
+  return lastEcsData;
+}
 
-    let addrBytes;
-    let family;
-    if (addrStr.includes(":")) {
-      // IPv6
-      family = 2;
-      // Normalise using URL trick, then expand
-      const normalized = new URL(`https://[${addrStr}]`).hostname.slice(1, -1);
-      let groups;
-      if (normalized.includes("::")) {
-        const [l, r] = normalized.split("::");
-        const lg = l ? l.split(":") : [];
-        const rg = r ? r.split(":") : [];
-        groups = [...lg, ...new Array(8 - lg.length - rg.length).fill("0"), ...rg];
-      } else {
-        groups = normalized.split(":");
-      }
-      addrBytes = new Uint8Array(16);
-      for (let i = 0; i < 8; i++) {
-        const v = parseInt(groups[i] || "0", 16);
-        addrBytes[i * 2]     = (v >> 8) & 0xff;
-        addrBytes[i * 2 + 1] =  v       & 0xff;
-      }
-    } else {
-      // IPv4
-      family = 1;
-      const parts = addrStr.split(".");
-      if (parts.length !== 4) return null;
-      addrBytes = new Uint8Array(4);
-      for (let i = 0; i < 4; i++) {
-        const val = parseInt(parts[i], 10);
-        if (isNaN(val) || val < 0 || val > 255) return null;
-        addrBytes[i] = val;
-      }
-    }
+// ECS RDATA for a prefix: FAMILY(2) + SOURCE-PREFIX-LEN(1) +
+// SCOPE-PREFIX-LEN(1) + ADDRESS. Only the bytes the prefix covers are sent,
+// with the bits past it zeroed: RFC 7871 Section 6 requires that, and
+// resolvers answer FORMERR to an address such as 203.0.113.77/20 that leaves
+// host bits set (parsePrefix and makePrefix clear them).
+function ecsOptionData(prefix) {
+  const addr = prefix.addr.subarray(0, Math.ceil(prefix.bits / 8));
+  const rdata = new Uint8Array(4 + addr.length);
+  rdata[1] = prefix.addr.length === 4 ? 1 : 2; // FAMILY
+  rdata[2] = prefix.bits;                      // SOURCE-PREFIX-LEN; SCOPE = 0
+  rdata.set(addr, 4);
+  return rdata;
+}
 
-    // Only include the bytes covered by the prefix length
-    const bytesNeeded = Math.ceil(prefix / 8);
-    const addr = addrBytes.subarray(0, bytesNeeded);
+// The source prefix of an ECS option in a query (RDATA bytes), or null when
+// the option is malformed. RFC 7871 Section 6 defines FAMILY 1 and 2 only
+// (IANA lists 0 as reserved), sets SCOPE PREFIX-LENGTH to 0 in queries, and
+// asks for FORMERR on too few or too many ADDRESS octets or on bits set past
+// SOURCE PREFIX-LENGTH; a SOURCE past the family's width is out of range (RFC
+// 6891 Section 7).
+function ecsOptionPrefix(data) {
+  if (data.length < 4) return null;
+  const family = (data[0] << 8) | data[1];
+  if (family !== 1 && family !== 2) return null;
+  if (data[3] !== 0) return null;
+  const bits = data[2];
+  const addr = new Uint8Array(family === 1 ? 4 : 16);
+  if (data.length - 4 !== Math.ceil(bits / 8) || data.length - 4 > addr.length) return null;
+  if (bits % 8 && (data[data.length - 1] & (0xff >> (bits % 8)))) return null;
+  addr.set(data.subarray(4));
+  return makePrefix(addr, bits);
+}
 
-    // ECS RDATA: FAMILY(2) + SOURCE-PREFIX-LEN(1) + SCOPE-PREFIX-LEN(1) + ADDRESS
-    const rdata = new Uint8Array(4 + addr.length);
-    rdata[0] = 0;      rdata[1] = family; // FAMILY
-    rdata[2] = prefix; rdata[3] = 0;      // SOURCE-PREFIX-LEN, SCOPE-PREFIX-LEN=0
-    rdata.set(addr, 4);
-    return rdata;
-  } catch { return null; }
+// The client subnet forward mode passes upstream, as a prefix with host bits
+// cleared, or null: the client sent no ECS option, or one that is malformed or
+// not forwardable (see isForwardableEcsPrefix).
+function forwardedEcsPrefix(opt) {
+  const ecs = opt && opt.options.find(o => o.code === 8);
+  const prefix = ecs && ecsOptionPrefix(ecs.data);
+  return prefix && isForwardableEcsPrefix(prefix) ? prefix : null;
+}
+
+/**
+ * The subnet ECS forward mode sends upstream for a wire query, as
+ * "address/length", or null when none is (no ECS option, or one that is
+ * malformed or not publicly routable). Answers from ECS-aware upstreams are
+ * tailored to that subnet, so RFC 7871 Section 7.3 caches them per subnet.
+ *
+ * @param {Uint8Array} buf - Client wire query
+ * @returns {string|null}
+ */
+export function forwardedEcsSubnet(buf) {
+  const prefix = forwardedEcsPrefix(parseOpt(buf));
+  return prefix && formatPrefix(prefix);
+}
+
+/**
+ * The edns_client_subnet value ECS forward mode sends upstream for a JSON
+ * query, as "address/length" with host bits cleared, or null when none is.
+ * A bare address counts as a single-address prefix.
+ *
+ * @param {string|null} value - The client's edns_client_subnet parameter
+ * @returns {string|null}
+ */
+export function forwardedJsonEcsSubnet(value) {
+  const prefix = value === null ? null : parsePrefix(value.trim(), true);
+  return prefix && isForwardableEcsPrefix(prefix) ? formatPrefix(prefix) : null;
+}
+
+// ---------------------------------------------------------------------------
+// EDNS(0) Padding (RFC 7830 / RFC 8467)
+// ---------------------------------------------------------------------------
+
+// Block sizes RFC 8467 Section 4.1 recommends: 128 octets for queries, 468
+// for responses.
+export const QUERY_PADDING_BLOCK = 128;
+export const RESPONSE_PADDING_BLOCK = 468;
+const PADDING_OPTION = 12;
+const MAX_MESSAGE = 65535;
+
+// A random 0..max-1, from the platform's CSPRNG.
+function randomBelow(max) {
+  const b = new Uint16Array(1);
+  crypto.getRandomValues(b);
+  return b[0] % max;
+}
+
+/**
+ * Adds an EDNS(0) Padding option (RFC 7830) to the message's OPT record so
+ * its size becomes a multiple of block. A random 0..block-1
+ * octets are added before rounding up, so the same message does not always
+ * land on the same size (RFC 8467 Section 3). Any Padding option already
+ * there is replaced. Padding octets are zero (RFC 7830 Section 3). The
+ * message is returned without padding if it has no OPT record or padding
+ * would take it past 65535 octets.
+ *
+ * @param {Uint8Array} buf - Wire message
+ * @param {number} block - QUERY_PADDING_BLOCK or RESPONSE_PADDING_BLOCK
+ * @returns {Uint8Array}
+ */
+export function padMessage(buf, block) {
+  const opt = parseOpt(buf);
+  if (!opt) return buf;
+  const options = opt.options.filter(o => o.code !== PADDING_OPTION);
+  const bare = buildOptRecord(opt.doBit, options, opt.extRcode);
+  // Message size with the OPT record but no Padding option, plus the
+  // option's own 4-octet header.
+  const size = buf.length - (opt.rrEnd - opt.rrStart) + bare.length + 4;
+  const jitter = randomBelow(block);
+  let pad = jitter + (block - ((size + jitter) % block)) % block;
+  if (size + pad > MAX_MESSAGE) pad = (block - (size % block)) % block;
+  if (size + pad > MAX_MESSAGE) return replaceOpt(buf, opt, bare);
+  options.push({ code: PADDING_OPTION, data: new Uint8Array(pad) });
+  return replaceOpt(buf, opt, buildOptRecord(opt.doBit, options, opt.extRcode));
+}
+
+/**
+ * Whether a wire query carries an EDNS(0) Padding option. A responder MUST
+ * then pad its response (RFC 7830 Section 3).
+ *
+ * @param {Uint8Array|null} query
+ * @returns {boolean}
+ */
+export function queryHasPadding(query) {
+  const opt = query && query.length >= 12 ? parseOpt(query) : null;
+  return !!opt && opt.options.some(o => o.code === PADDING_OPTION);
 }
 
 /**
@@ -599,11 +808,15 @@ export function buildEcsOption(subnetStr) {
  *   always populated with DNSSEC-signed records; handler.js strips DNSSEC RRs
  *   from responses to non-DO clients.
  *   ECS  (code 8)  cfg.PRIVACY_ECS_MODE:  "strip" removes it; "forward" passes it
- *                  through if present; "substitute" injects a fixed subnet.
+ *                  through if present, well formed and publicly routable (or
+ *                  /0); "substitute" injects a fixed subnet.
  *   Cookie (code 10) cfg.PRIVACY_COOKIES_MODE: "strip" removes it; "reoriginate"
  *                  replaces it with the proxy's own per-upstream cookie (cookieBytes).
  *   NSID (code 3)  cfg.PRIVACY_NSID_MODE: "strip" removes it; "forward" passes it
  *                  through; "substitute" removes it (proxy handles NSID at response time).
+ *   Padding (code 12) The client's is dropped. With cfg.PRIVACY_UPSTREAM_PADDING
+ *                  the query gets the worker's own, to a multiple of 128 octets
+ *                  (RFC 8467 Section 4.1), so its size says little about the name.
  *   All other options are stripped (privacy-by-default for unknown options).
  *
  * @param {Uint8Array} buf - Outgoing DNS wire query
@@ -622,9 +835,13 @@ export function processEdnsOutgoing(buf, cfg, cookieBytes) {
   const newOptions = [];
 
   // ECS
-  if (cfg.PRIVACY_ECS_MODE === "forward" && opt) {
-    const ecsOpt = opt.options.find(o => o.code === 8);
-    if (ecsOpt) newOptions.push(ecsOpt);
+  if (cfg.PRIVACY_ECS_MODE === "forward") {
+    // Rebuilt from the parsed prefix rather than copied: the client's bytes
+    // may carry host bits past the prefix length or a non-zero SCOPE, which
+    // RFC 7871 Section 6 forbids in a query and resolvers answer FORMERR. It
+    // is also exactly the subnet the cache key names (forwardedEcsSubnet).
+    const prefix = forwardedEcsPrefix(opt);
+    if (prefix) newOptions.push({ code: 8, data: ecsOptionData(prefix) });
   } else if (addSubstEcs) {
     const ecsData = buildEcsOption(cfg.PRIVACY_ECS_SUBNET);
     if (ecsData) newOptions.push({ code: 8, data: ecsData });
@@ -643,7 +860,224 @@ export function processEdnsOutgoing(buf, cfg, cookieBytes) {
   // An OPT record with DO=1 is always emitted in outgoing queries. Every OPT the
   // client sent is removed first, so nothing it attached can reach the upstream
   // regardless of what its header counts claimed.
-  return appendOpt(stripAllOpts(buf), buildOptRecord(true, newOptions));
+  const out = appendOpt(stripAllOpts(buf), buildOptRecord(true, newOptions));
+  return cfg.PRIVACY_UPSTREAM_PADDING ? padMessage(out, QUERY_PADDING_BLOCK) : out;
+}
+
+/**
+ * A copy of a client's wire query with the header the worker sends upstream:
+ * ID 0 (RFC 8484 Section 4.1), opcode QUERY, RD=1, and of the client's flags
+ * only CD and AD. The answer is cached and shared, so no other client header
+ * bit may change it. The client's RD bit is restored in its reply
+ * (restampReply).
+ *
+ * @param {Uint8Array} buf - Client wire query (at least a 12-byte header)
+ * @returns {Uint8Array}
+ */
+export function upstreamQueryHeader(buf) {
+  const out = buf.slice();
+  out[0] = 0; out[1] = 0;
+  out[2] = 0x01;          // QR=0, OPCODE=QUERY, AA=0, TC=0, RD=1
+  out[3] = buf[3] & 0x30; // AD and CD; RA, Z and RCODE clear
+  return out;
+}
+
+/**
+ * The QTYPE a JSON ?type= value names, as normalizeType returns it: a known
+ * mnemonic, a decimal number, or the RFC 3597 Section 5 form "TYPEnnn".
+ * Returns null for anything else, which no wire query can carry.
+ *
+ * @param {string} type
+ * @returns {number|null}
+ */
+export function jsonQtype(type) {
+  const known = DNS_TYPE_TO_NUMBER[type];
+  if (known !== undefined) return known;
+  const m = /^(?:TYPE)?(\d{1,5})$/.exec(type);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n <= 65535 ? n : null;
+}
+
+/**
+ * The wire query sent upstream for a JSON request, from the values jsonQuery
+ * read: the canonical name, its QTYPE and the CD flag, with header and EDNS
+ * left to upstreamQueryHeader and processEdnsOutgoing exactly as for a wire
+ * client. In ECS forward mode the subnet that is forwarded (and keys the
+ * cache) rides in an ECS option, where processEdnsOutgoing reads a wire
+ * client's.
+ *
+ * Each label is the UTF-8 encoding of the name's text between dots; the name
+ * is the cache key's, so the key and the query cannot name different domains.
+ * Returns null when the name has no valid wire form: an empty label, a label
+ * over 63 octets or a name over 255 octets (RFC 1035 Section 2.3.4).
+ *
+ * @param {string} name - Canonical name ("." for the root)
+ * @param {number} qtype
+ * @param {boolean} cd
+ * @param {string|null} [ecsSubnet] - Forwarded subnet ("address/length")
+ * @returns {Uint8Array|null}
+ */
+export function buildJsonWireQuery(name, qtype, cd, ecsSubnet = null) {
+  const labels = [];
+  let nameLen = 1; // root label
+  if (name !== ".") {
+    for (const text of name.split(".")) {
+      const label = TEXT_ENCODER.encode(text);
+      if (label.length === 0 || label.length > 63) return null;
+      labels.push(label);
+      nameLen += 1 + label.length;
+    }
+  }
+  if (nameLen > 255) return null;
+
+  const buf = new Uint8Array(12 + nameLen + 4);
+  buf[2] = 0x01;            // RD=1
+  buf[3] = cd ? 0x10 : 0;   // CD
+  buf[5] = 1;               // QDCOUNT=1
+  let off = 12;
+  for (const label of labels) {
+    buf[off++] = label.length;
+    buf.set(label, off);
+    off += label.length;
+  }
+  buf[off++] = 0;
+  buf[off++] = (qtype >> 8) & 0xff;
+  buf[off++] = qtype & 0xff;
+  buf[off++] = 0;
+  buf[off] = 1;             // QCLASS IN
+
+  const prefix = ecsSubnet ? parsePrefix(ecsSubnet) : null;
+  return prefix ? appendOpt(buf, buildOptRecord(false, [{ code: 8, data: ecsOptionData(prefix) }])) : buf;
+}
+
+/**
+ * Fits a wire reply -- fresh, cached or blocked, possibly built from another
+ * client's query -- to the client's own query:
+ *   - RD and CD are copied from the query (RFC 1035 S4.1.1, RFC 4035 S3.1.6).
+ *   - AD is kept only when the query set DO or AD (RFC 6840 Section 5.8).
+ *   - The question is the client's own bytes (DNS 0x20 case kept).
+ *   - With EDNS, an OPT record with the client's DO bit, and ECS only if the
+ *     query had it (RFC 7871 Section 7.2).
+ *   - Without EDNS, no OPT record, and so no EDE (RFC 6891 Section 7).
+ * The ID is restored by the caller.
+ *
+ * @param {Uint8Array} buf - Wire reply; header and question are rewritten in place
+ * @param {Uint8Array|null} query - The client's wire query
+ * @returns {Uint8Array}
+ */
+export function restampReply(buf, query) {
+  if (!query || query.length < 12 || !buf || buf.length < 12) return buf;
+  const queryOpt = parseOpt(query);
+  buf[2] = (buf[2] & 0xfe) | (query[2] & 0x01);
+  buf[3] = (buf[3] & 0xef) | (query[3] & 0x10);
+  if (!(query[3] & 0x20) && !(queryOpt && queryOpt.doBit)) buf[3] &= 0xdf;
+  if (sameQuestion(query, buf)) buf.set(query.subarray(12, questionEnd(query)), 12);
+
+  const opt = parseOpt(buf);
+  if (!queryOpt) return opt ? removeOpt(buf, opt) : buf;
+  if (!opt) return appendOpt(buf, buildOptRecord(queryOpt.doBit, []));
+  const keepEcs = queryOpt.options.some(o => o.code === 8);
+  const options = keepEcs ? opt.options : opt.options.filter(o => o.code !== 8);
+  if (opt.doBit === queryOpt.doBit && options.length === opt.options.length) return buf;
+  return replaceOpt(buf, opt, buildOptRecord(queryOpt.doBit, options, opt.extRcode));
+}
+
+/**
+ * Adds the CNAME a DNAME answer implies when the reply lacks it (RFC 6672
+ * Section 3.4, a resolver answering an old client). The first DNAME in the
+ * Answer whose owner is a proper ancestor of the query name yields
+ * <qname> CNAME <qname minus the owner, plus the DNAME target>, with the
+ * DNAME's TTL (RFC 6672 Section 5.3.1), placed right after the DNAME. Nothing
+ * is added when the Answer already has a CNAME for the query name, or when the
+ * synthesized name would exceed 255 octets (RFC 6672 Section 2.2: YXDOMAIN,
+ * the upstream's to say).
+ *
+ * Names are compared octet by octet with ASCII case folded (RFC 4343). The
+ * CNAME's owner is a pointer to the question name.
+ *
+ * @param {Uint8Array} buf - Wire reply
+ * @returns {Uint8Array} buf, or a new buffer with the CNAME added
+ */
+export function synthesizeDname(buf) {
+  if (!buf || buf.length < 12) return buf;
+  try {
+    const ancount = (buf[6] << 8) | buf[7];
+    if (ancount === 0 || ((buf[4] << 8) | buf[5]) !== 1) return buf;
+    const qEnd = questionEnd(buf);
+    if (qEnd < 0) return buf;
+    const qname = nameLabels(buf, 12).labels;
+
+    let off = qEnd;
+    let dname = null;
+    for (let i = 0; i < ancount; i++) {
+      const owner = nameLabels(buf, off);
+      off = owner.offset;
+      if (off + 10 > buf.length) return buf;
+      const type = (buf[off] << 8) | buf[off + 1];
+      const end = off + 10 + ((buf[off + 8] << 8) | buf[off + 9]);
+      if (end > buf.length) return buf;
+      if (type === 5 && labelsEqual(owner.labels, qname)) return buf; // CNAME already there
+      if (type === 39 && !dname && owner.labels.length < qname.length &&
+          labelsEqual(owner.labels, qname.slice(qname.length - owner.labels.length))) {
+        dname = { end, ttl: buf.subarray(off + 4, off + 8), target: nameLabels(buf, off + 10).labels, prefix: qname.length - owner.labels.length };
+      }
+      off = end;
+    }
+    if (!dname) return buf;
+
+    const rdata = [];
+    for (const label of [...qname.slice(0, dname.prefix), ...dname.target]) rdata.push(label.length, ...label);
+    rdata.push(0);
+    if (rdata.length > 255) return buf;
+
+    const rr = new Uint8Array(12 + rdata.length);
+    rr.set([0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01]); // owner: the question name; CNAME, IN
+    rr.set(dname.ttl, 6);
+    rr[10] = (rdata.length >> 8) & 0xff; rr[11] = rdata.length & 0xff;
+    rr.set(rdata, 12);
+
+    const out = new Uint8Array(buf.length + rr.length);
+    out.set(buf.subarray(0, dname.end));
+    out.set(rr, dname.end);
+    out.set(buf.subarray(dname.end), dname.end + rr.length);
+    out[6] = ((ancount + 1) >> 8) & 0xff; out[7] = (ancount + 1) & 0xff;
+    return out;
+  } catch { return buf; }
+}
+
+// The labels of the (possibly compressed) name at off, as raw octets, and the
+// offset just past it. Throws on a pointer loop or a name running off the end.
+function nameLabels(buf, off) {
+  const labels = [];
+  let next = -1;
+  for (let hops = 0; ; hops++) {
+    if (hops > 128 || off >= buf.length) throw new RangeError("bad DNS name");
+    const len = buf[off];
+    if (len === 0) break;
+    if ((len & 0xc0) === 0xc0) {
+      if (off + 1 >= buf.length) throw new RangeError("bad DNS name");
+      if (next < 0) next = off + 2;
+      off = ((len & 0x3f) << 8) | buf[off + 1];
+      continue;
+    }
+    if (len > 63 || off + 1 + len > buf.length) throw new RangeError("bad DNS name");
+    labels.push(buf.subarray(off + 1, off + 1 + len));
+    off += 1 + len;
+  }
+  return { labels, offset: next < 0 ? off + 1 : next };
+}
+
+// True when two label lists name the same domain (ASCII case folded).
+function labelsEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].length !== b[i].length) return false;
+    for (let j = 0; j < a[i].length; j++) {
+      if (foldAscii(a[i][j]) !== foldAscii(b[i][j])) return false;
+    }
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -657,11 +1091,13 @@ const DNSSEC_AUTH_TYPES = new Set([46, 47, 48, 50]); // RRSIG, NSEC, DNSKEY, NSE
 
 /**
  * Strip DNSSEC authentication records from a DNS wire response when the
- * client did not set the DO (DNSSEC OK) bit (RFC 4035 Section 3.1.4.1).
+ * client did not set the DO (DNSSEC OK) bit (RFC 4035 Section 3.1.4.1,
+ * RFC 3225 Section 3).
  *
  * RRSIG/NSEC/NSEC3/DNSKEY records are removed from the Answer section unless
  * their type equals queryQtype (explicit request exception); in the Authority
- * section they are always removed. ANCOUNT/NSCOUNT are updated accordingly.
+ * and Additional sections they are always removed. The OPT record is not one
+ * of them and stays. ANCOUNT/NSCOUNT/ARCOUNT are updated accordingly.
  * Returns the original buffer if no records need to be removed.
  *
  * @param {Uint8Array} buf - DNS wire response
@@ -672,46 +1108,51 @@ export function stripDnssecFromWire(buf, queryQtype) {
   if (buf.length < 12) return buf;
   try {
     const qdcount = (buf[4] << 8) | buf[5];
-    const ancount = (buf[6] << 8) | buf[7];
-    const nscount = (buf[8] << 8) | buf[9];
+    const counts = [(buf[6] << 8) | buf[7], (buf[8] << 8) | buf[9], (buf[10] << 8) | buf[11]];
 
     let off = 12;
     for (let q = 0; q < qdcount; q++) { off = skipName(buf, off); off += 4; }
     const qSectionEnd = off;
 
-    const parts = [];
-    let newAn = 0, newNs = 0;
-
     // A record we cannot fully parse makes every following offset meaningless:
     // continuing would splice bytes out of the middle of a record and emit a
-    // message whose section counts disagree with its contents. Rebuilding is
-    // only safe when the whole Answer and Authority run parses cleanly, so any
-    // truncation returns the input untouched.
-    for (let i = 0; i < ancount + nscount; i++) {
-      const isAnswer = i < ancount;
-      const start = off;
-      off = skipName(buf, off);
-      if (off + 10 > buf.length) return buf;
-      const rrtype = (buf[off] << 8) | buf[off + 1];
-      const rdlen  = (buf[off + 8] << 8) | buf[off + 9];
-      const end    = off + 10 + rdlen;
-      if (end > buf.length) return buf; // rdlength runs past the buffer
-      // Answer keeps the type actually asked for (RFC 4035 S3.1.4.1);
-      // Authority strips unconditionally.
-      const keep = isAnswer
-        ? (!DNSSEC_AUTH_TYPES.has(rrtype) || rrtype === queryQtype)
-        : !DNSSEC_AUTH_TYPES.has(rrtype);
-      if (keep) { if (isAnswer) newAn++; else newNs++; }
-      parts.push({ start, end, keep });
-      off = end;
-    }
+    // message whose section counts disagree with its contents. So the Answer
+    // and Authority run must parse cleanly or the input is returned untouched.
+    // An Additional section that does not parse is kept as it is, unfiltered,
+    // so a damaged tail never stops the Answer and Authority being stripped.
+    const parts = [];
+    const kept = [0, 0, 0];
+    const readSection = (sec) => {
+      const sectionParts = [];
+      let o = off;
+      for (let i = 0; i < counts[sec]; i++) {
+        const start = o;
+        o = skipName(buf, o);
+        if (o + 10 > buf.length) return false;
+        const rrtype = (buf[o] << 8) | buf[o + 1];
+        const end = o + 10 + ((buf[o + 8] << 8) | buf[o + 9]);
+        if (end > buf.length) return false; // rdlength runs past the buffer
+        // Answer keeps the type actually asked for (RFC 4035 S3.1.4.1);
+        // Authority and Additional strip unconditionally.
+        const keep = !DNSSEC_AUTH_TYPES.has(rrtype) || (sec === 0 && rrtype === queryQtype);
+        sectionParts.push({ start, end, keep, sec });
+        o = end;
+      }
+      for (const p of sectionParts) { parts.push(p); if (p.keep) kept[p.sec]++; }
+      off = o;
+      return true;
+    };
+    if (!readSection(0) || !readSection(1)) return buf;
+    if (!readSection(2)) kept[2] = counts[2];
 
-    if (newAn === ancount && newNs === nscount) return buf; // nothing to strip
+    if (kept[0] === counts[0] && kept[1] === counts[1] && kept[2] === counts[2]) return buf; // nothing to strip
 
-    const addStart = off;
+    // Bytes after the last parsed record: an unparsed Additional section, or
+    // trailing bytes, carried over as they are.
+    const tailStart = off;
     let newLen = qSectionEnd;
     for (const p of parts) if (p.keep) newLen += p.end - p.start;
-    newLen += buf.length - addStart;
+    newLen += buf.length - tailStart;
 
     const out = new Uint8Array(newLen);
     out.set(buf.subarray(0, qSectionEnd));
@@ -719,9 +1160,10 @@ export function stripDnssecFromWire(buf, queryQtype) {
     for (const p of parts) {
       if (p.keep) { out.set(buf.subarray(p.start, p.end), w); w += p.end - p.start; }
     }
-    out.set(buf.subarray(addStart), w);
-    out[6] = (newAn >> 8) & 0xff; out[7] = newAn & 0xff;
-    out[8] = (newNs >> 8) & 0xff; out[9] = newNs & 0xff;
+    out.set(buf.subarray(tailStart), w);
+    out[6] = (kept[0] >> 8) & 0xff; out[7] = kept[0] & 0xff;
+    out[8] = (kept[1] >> 8) & 0xff; out[9] = kept[1] & 0xff;
+    out[10] = (kept[2] >> 8) & 0xff; out[11] = kept[2] & 0xff;
     return out;
   } catch { return buf; }
 }
@@ -740,15 +1182,20 @@ export function stripDnssecFromJson(json, queryQtype) {
     Array.isArray(arr) && arr.some(rr =>
       DNSSEC_AUTH_TYPES.has(rr.type) && (forAuth || rr.type !== queryQtype)
     );
-  if (!hasStrippable(json.Answer, false) && !hasStrippable(json.Authority, true)) return json;
+  if (!hasStrippable(json.Answer, false) && !hasStrippable(json.Authority, true) &&
+      !hasStrippable(json.Additional, true)) return json;
   const result = { ...json };
   if (Array.isArray(result.Answer)) {
     result.Answer = result.Answer.filter(rr =>
       !DNSSEC_AUTH_TYPES.has(rr.type) || rr.type === queryQtype
     );
   }
-  if (Array.isArray(result.Authority)) {
-    result.Authority = result.Authority.filter(rr => !DNSSEC_AUTH_TYPES.has(rr.type));
+  // wireToJson emits no Additional array, but a JSON entry cached before
+  // upstreams were asked over wire may carry one.
+  for (const section of ["Authority", "Additional"]) {
+    if (Array.isArray(result[section])) {
+      result[section] = result[section].filter(rr => !DNSSEC_AUTH_TYPES.has(rr.type));
+    }
   }
   return result;
 }
@@ -768,7 +1215,8 @@ export function stripDnssecFromJson(json, queryQtype) {
  *   EDE    (code 15) Always passed through (RFC 8914 diagnostic info for clients).
  *   All other options are stripped.
  *
- *   OPT is removed entirely when no options remain and DO bit is unset.
+ *   OPT is removed entirely when no options remain, the DO bit is unset and
+ *   there is no extended rcode to carry. Rewrites keep the extended rcode.
  *
  * @param {Uint8Array} buf - Upstream DNS wire response
  * @param {object} cfg - Runtime config object from getConfig()
@@ -808,9 +1256,9 @@ export function processEdnsIncoming(buf, cfg, onServerCookie) {
     }
   }
 
-  const keepOpt = newOptions.length > 0 || opt.doBit;
+  const keepOpt = newOptions.length > 0 || opt.doBit || opt.extRcode !== 0;
   if (!keepOpt) return removeOpt(buf, opt);
-  return replaceOpt(buf, opt, buildOptRecord(opt.doBit, newOptions));
+  return replaceOpt(buf, opt, buildOptRecord(opt.doBit, newOptions, opt.extRcode));
 }
 
 /**
@@ -827,7 +1275,34 @@ export function clearDoBitInResponse(buf) {
   if (buf.length < 12) return buf;
   const opt = parseOpt(buf);
   if (!opt || !opt.doBit) return buf;
-  return replaceOpt(buf, opt, buildOptRecord(false, opt.options));
+  return replaceOpt(buf, opt, buildOptRecord(false, opt.options, opt.extRcode));
+}
+
+/**
+ * True when a wire query carries an EDNS OPT record, i.e. the client
+ * implements EDNS (RFC 6891).
+ *
+ * @param {Uint8Array|null} buf
+ * @returns {boolean}
+ */
+export function hasOptRecord(buf) {
+  return !!buf && parseOpt(buf) !== null;
+}
+
+/**
+ * Remove the OPT record from a wire response for a client whose query had
+ * none. RFC 6891 Section 7: such a requestor implements no part of EDNS, and
+ * the responder MUST NOT include an OPT record -- which also drops any EDE,
+ * since RFC 8914 Section 2 carries it only to queries that had an OPT.
+ * Returns the buffer unchanged when it has no OPT record.
+ *
+ * @param {Uint8Array} buf - DNS wire response
+ * @returns {Uint8Array}
+ */
+export function stripOptRecord(buf) {
+  if (!buf || buf.length < 12) return buf;
+  const opt = parseOpt(buf);
+  return opt ? removeOpt(buf, opt) : buf;
 }
 
 /**
@@ -842,18 +1317,6 @@ export function hasDoBit(buf) {
   if (!buf || buf.length < 12) return false;
   const opt = parseOpt(buf);
   return !!opt && opt.doBit;
-}
-
-/**
- * True when the query carries an EDNS Client Subnet option (RFC 7871, code 8).
- * Used to keep subnet-specific answers out of the shared edge cache.
- *
- * @param {Uint8Array} buf
- * @returns {boolean}
- */
-export function hasEcsOption(buf) {
-  const opt = parseOpt(buf);
-  return !!opt && opt.options.some(o => o.code === 8);
 }
 
 /**
@@ -882,16 +1345,15 @@ export function hasNsidRequest(buf) {
  */
 export function injectNsidToResponse(buf, nsidValue) {
   if (!nsidValue || buf.length < 12) return buf;
-  // Encode NSID as raw ASCII bytes
-  const valueBytes = new Uint8Array(nsidValue.length);
-  for (let i = 0; i < nsidValue.length; i++) valueBytes[i] = nsidValue.charCodeAt(i) & 0xff;
-  const nsidOption = { code: 3, data: valueBytes };
+  // UTF-8, like the EDE text: masking char codes to a byte would garble any
+  // non-ASCII character in the configured value.
+  const nsidOption = { code: 3, data: TEXT_ENCODER.encode(nsidValue) };
 
   const opt = parseOpt(buf);
   if (opt) {
     const filteredOpts = opt.options.filter(o => o.code !== 3);
     filteredOpts.push(nsidOption);
-    return replaceOpt(buf, opt, buildOptRecord(opt.doBit, filteredOpts));
+    return replaceOpt(buf, opt, buildOptRecord(opt.doBit, filteredOpts, opt.extRcode));
   }
   return appendOpt(buf, buildOptRecord(false, [nsidOption]));
 }
@@ -1167,80 +1629,135 @@ function clampTtl(ttl) {
   return Math.max(0, Math.min(0x7fffffff, Math.floor(ttl)));
 }
 
+// Reads or writes the 32-bit big-endian value at off.
+function readU32(buf, off) {
+  return ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0;
+}
+function writeU32(buf, off, v) {
+  buf[off] = (v >>> 24) & 0xff; buf[off + 1] = (v >>> 16) & 0xff;
+  buf[off + 2] = (v >>> 8) & 0xff; buf[off + 3] = v & 0xff;
+}
+
 /**
- * Rewrite every resource-record TTL in a DNS wire response to `ttl`.
+ * Apply the client TTL policy to a DNS wire response.
  *
- * OS-level DoH clients cache on the record TTL and ignore Cache-Control, so the
- * message body is the only place this value takes effect. Answer, Authority and
- * Additional are rewritten; the OPT pseudo-record (type 41) is skipped because
- * RFC 6891 Section 6.1.3 repurposes its TTL field as rcode/version/flags.
+ *   cap        Seconds the cached entry has left, or null for a fresh answer.
+ *              A record is never given more than that, and never less than 1.
+ *   floor      Minimum TTL of every record (MIN_CACHE_TTL_FLOOR). 0 passes
+ *              the upstream TTLs through.
+ *   negMin     Minimum negative-caching time (MIN_NEGATIVE_TTL). An SOA in the
+ *              authority section has its TTL raised to it: RFC 2308 caches a
+ *              negative answer for the lesser of that TTL and MINIMUM.
+ *   negMinimum Also raise that SOA's MINIMUM field to negMin. MINIMUM is
+ *              covered by the SOA's RRSIG, so callers set this only for
+ *              clients that did not ask for DNSSEC records.
  *
- * Returns the buffer unchanged when it is too short or cannot be parsed.
+ * Blocked replies use { cap, floor: 0, negMin: 0 }: they carry the blocked TTL
+ * they were built with. An SOA in the answer section is data the client asked
+ * for and only gets the floor. The OPT pseudo-record (type 41) is skipped: RFC
+ * 6891 Section 6.1.3 reuses its TTL field for the extended rcode and flags.
  *
  * @param {Uint8Array} buf - DNS wire response
- * @param {number} ttl - TTL in seconds
- * @returns {Uint8Array}
+ * @param {{ cap: number|null, floor: number, negMin: number, negMinimum: boolean }} policy
+ * @returns {{ buf: Uint8Array, minTtl: number|null }} The shaped message (the
+ *   input itself when nothing changed; the input is never written to) and the
+ *   lowest TTL of the answer and authority sections after shaping, or null
+ *   when there is none or the message cannot be parsed.
  */
-export function setTtlWire(buf, ttl) {
-  if (!buf || buf.length < 12) return buf;
-  const value = clampTtl(ttl);
+export function shapeTtlsWire(buf, policy) {
+  if (!buf || buf.length < 12) return { buf, minTtl: null };
+  const cap = policy.cap == null ? null : Math.max(1, clampTtl(policy.cap));
+  const floor = clampTtl(policy.floor || 0);
+  const negMin = clampTtl(policy.negMin || 0);
   try {
     const qdcount = (buf[4] << 8) | buf[5];
     const ancount = (buf[6] << 8) | buf[7];
     const nscount = (buf[8] << 8) | buf[9];
     const arcount = (buf[10] << 8) | buf[11];
-
     let off = 12;
-    for (let q = 0; q < qdcount; q++) { off = skipName(buf, off); off += 4; }
+    for (let q = 0; q < qdcount; q++) off = skipName(buf, off) + 4;
 
-    const b1 = (value >>> 24) & 0xff, b2 = (value >>> 16) & 0xff;
-    const b3 = (value >>> 8) & 0xff,  b4 = value & 0xff;
-
-    // Copy lazily: when every record already carries the target TTL the input
-    // is returned as-is. The input is never written to.
     let out = buf;
-    const total = ancount + nscount + arcount;
-    for (let r = 0; r < total; r++) {
-      off = skipName(out, off);
-      if (off + 10 > out.length) break;
-      const rrtype = (out[off] << 8) | out[off + 1];
-      // RFC 6891 S.6.1.3: OPT reuses the TTL field for rcode/version/flags.
-      if (rrtype !== 41 &&
-          (out[off + 4] !== b1 || out[off + 5] !== b2 ||
-           out[off + 6] !== b3 || out[off + 7] !== b4)) {
-        if (out === buf) out = new Uint8Array(buf);
-        out[off + 4] = b1;
-        out[off + 5] = b2;
-        out[off + 6] = b3;
-        out[off + 7] = b4;
+    const write = (at, v) => {
+      if (readU32(out, at) === v) return;
+      if (out === buf) out = new Uint8Array(buf);
+      writeU32(out, at, v);
+    };
+    let minTtl = Infinity;
+    for (let r = 0; r < ancount + nscount + arcount; r++) {
+      off = skipName(buf, off);
+      if (off + 10 > buf.length) return { buf, minTtl: null };
+      const rrtype = (buf[off] << 8) | buf[off + 1];
+      const end = off + 10 + ((buf[off + 8] << 8) | buf[off + 9]);
+      if (end > buf.length) return { buf, minTtl: null };
+      if (rrtype !== 41) {
+        let ttl = readU32(buf, off + 4);
+        if (cap !== null && ttl > cap) ttl = cap;
+        if (ttl < floor) ttl = floor;
+        const negativeSoa = rrtype === 6 && r >= ancount && r < ancount + nscount;
+        if (negativeSoa && ttl < negMin) ttl = negMin;
+        write(off + 4, ttl);
+        // MINIMUM is the last four octets of the SOA RDATA (RFC 1035 3.3.13);
+        // the fixed fields alone take 20 octets after the two names.
+        if (negativeSoa && policy.negMinimum && end - (off + 10) >= 22 && readU32(buf, end - 4) < negMin) {
+          write(end - 4, negMin);
+        }
+        if (r < ancount + nscount && ttl < minTtl) minTtl = ttl;
       }
-      const rdlength = (out[off + 8] << 8) | out[off + 9];
-      off += 10 + rdlength;
+      off = end;
     }
-    return out;
-  } catch { return buf; }
+    return { buf: out, minTtl: minTtl === Infinity ? null : minTtl };
+  } catch {
+    return { buf, minTtl: null };
+  }
+}
+
+const DIGITS_ONLY_RE = /^[0-9]+$/;
+
+// The SOA data string with its last field, MINIMUM, raised to at least
+// value, or the string unchanged when that field is not a number.
+function raiseJsonSoaMinimum(data, value) {
+  const t = data.trimEnd();
+  const cut = t.lastIndexOf(" ") + 1;
+  const last = t.slice(cut);
+  return cut > 0 && DIGITS_ONLY_RE.test(last) && Number(last) < value ? t.slice(0, cut) + value : data;
 }
 
 /**
- * Rewrite every record TTL in a JSON DoH response to `ttl`.
- * Mirrors setTtlWire for the application/dns-json representation.
+ * JSON DoH counterpart of shapeTtlsWire. An SOA's MINIMUM is the last field of
+ * its data string.
  *
  * @param {object} json - Parsed JSON DoH response
- * @param {number} ttl - TTL in seconds
- * @returns {object} A new object; the input is not mutated.
+ * @param {{ cap: number|null, floor: number, negMin: number, negMinimum: boolean }} policy
+ * @returns {{ json: object, minTtl: number|null }} A new object (the input is
+ *   not mutated) and the lowest Answer or Authority TTL after shaping.
  */
-export function setTtlJson(json, ttl) {
-  if (!json || typeof json !== "object") return json;
-  const value = clampTtl(ttl);
+export function shapeTtlsJson(json, policy) {
+  if (!json || typeof json !== "object") return { json, minTtl: null };
+  const cap = policy.cap == null ? null : Math.max(1, clampTtl(policy.cap));
+  const floor = clampTtl(policy.floor || 0);
+  const negMin = clampTtl(policy.negMin || 0);
   const out = { ...json };
+  let minTtl = Infinity;
   for (const section of ["Answer", "Authority", "Additional"]) {
     const rrs = out[section];
     if (!Array.isArray(rrs)) continue;
-    out[section] = rrs.map(rr => (rr && typeof rr === "object" && typeof rr.TTL === "number")
-      ? { ...rr, TTL: value }
-      : rr);
+    out[section] = rrs.map(rr => {
+      if (!rr || typeof rr !== "object" || typeof rr.TTL !== "number") return rr;
+      let ttl = clampTtl(rr.TTL);
+      if (cap !== null && ttl > cap) ttl = cap;
+      if (ttl < floor) ttl = floor;
+      const shaped = { ...rr };
+      if (section === "Authority" && rr.type === 6) {
+        if (ttl < negMin) ttl = negMin;
+        if (policy.negMinimum && typeof rr.data === "string") shaped.data = raiseJsonSoaMinimum(rr.data, negMin);
+      }
+      shaped.TTL = ttl;
+      if (section !== "Additional" && ttl < minTtl) minTtl = ttl;
+      return shaped;
+    });
   }
-  return out;
+  return { json: out, minTtl: minTtl === Infinity ? null : minTtl };
 }
 
 // Returns the minimum TTL from a DNS wire response by scanning Answer + Authority RRs.
@@ -1325,7 +1842,8 @@ export function buildDnsResponse(name, ip, ttl = 300, rcode = 0, nscount = 0) {
   const rdlength = 4;
 
   // Header(12) + Question(nameBytes + 4) + pointer(2) + type/class/ttl/rdlen(10) + rdata(4)
-  const totalSize = 12 + nameBytes + 4 + (isNxdomain ? 0 : (2 + 10 + rdlength));
+  // + one SOA per nscount in the authority section
+  const totalSize = 12 + nameBytes + 4 + (isNxdomain ? 0 : (2 + 10 + rdlength)) + nscount * blockedSoaRR(0).length;
   const buf = new Uint8Array(totalSize);
 
   // Header
@@ -1368,24 +1886,39 @@ export function buildDnsResponse(name, ip, ttl = 300, rcode = 0, nscount = 0) {
     buf[off++] = parseInt(parts[3], 10);
   }
 
+  // Authority: nscount copies of a zone SOA owned by the question name.
+  for (let i = 0; i < nscount; i++) {
+    const soa = blockedSoaRR(ttl, 86400);
+    buf.set(soa, off);
+    off += soa.length;
+  }
+
   return buf;
 }
 
 /**
- * Build a SERVFAIL (rcode=2) wire-format response for a given query, used
- * when all upstreams fail (RFC 8484 s4.2.1: returned with HTTP 200, never a
- * bare 502). The question section from queryBytes is mirrored into the
- * response; if queryBytes is absent or malformed a header-only SERVFAIL is
- * returned.
+ * Build a locally generated error response carrying `rcode` for a query, e.g.
+ * SERVFAIL (2) when all upstreams fail (RFC 8484 S4.2.1: returned with HTTP
+ * 200, never a bare 502). The question section from queryBytes is mirrored
+ * into the response; if queryBytes is absent or malformed a header-only
+ * response is returned. An
+ * rcode above 15 (BADVERS) is split per RFC 6891 Section 6.1.3: the low four
+ * bits go in the header and the rest in an appended version-0 OPT record.
  *
  * @param {Uint8Array|null} queryBytes - Original query wire bytes (ID already zeroed)
+ * @param {number} rcode
  * @returns {Uint8Array}
  */
-export function buildServfailResponse(queryBytes) {
+export function buildErrorResponse(queryBytes, rcode) {
+  const out = buildHeaderAndQuestion(queryBytes, rcode & 0x0f);
+  return rcode > 15 ? appendOpt(out, buildOptRecord(false, [], rcode >> 4)) : out;
+}
+
+function buildHeaderAndQuestion(queryBytes, rcode) {
   const makeHeader = () => {
     const buf = new Uint8Array(12);
     buf[2] = 0x81; // QR=1, RD=1
-    buf[3] = 0x82; // RA=1, rcode=2 (SERVFAIL)
+    buf[3] = 0x80 | rcode; // RA=1, rcode
     return buf;
   };
 
@@ -1394,20 +1927,27 @@ export function buildServfailResponse(queryBytes) {
   try {
     const qdcount = (queryBytes[4] << 8) | queryBytes[5];
     let off = 12;
-    for (let q = 0; q < qdcount; q++) {
-      off = skipName(queryBytes, off);
-      off += 4; // QTYPE + QCLASS
+    if (qdcount === 1) {
+      // The single question must be a plain one: a compression pointer in the
+      // first name can only point at itself, and mirroring it would hand the
+      // client a name that loops (the FORMERR reply queryRejection asks for).
+      off = questionEnd(queryBytes);
+    } else {
+      for (let q = 0; q < qdcount; q++) {
+        off = skipName(queryBytes, off);
+        off += 4; // QTYPE + QCLASS
+      }
     }
     // A question that runs past the query is dropped, as in buildBlockedResponse:
     // copying it short would leave QDCOUNT claiming bytes the message lacks.
-    const truncated = off > queryBytes.length;
+    const truncated = off < 0 || off > queryBytes.length;
     const questionLen = truncated ? 0 : off - 12;
     const buf = new Uint8Array(12 + questionLen);
     buf[0] = queryBytes[0]; buf[1] = queryBytes[1]; // ID (0 per RFC 8484; restored by applyClientEdns)
     // RFC 1035 S4.1.1: OPCODE and RD bits MUST be copied from the request into the response.
     // RFC 4035 S3.1.6: CD bit MUST be copied from the request into the response.
     buf[2] = 0x80 | (queryBytes[2] & 0x79); // QR=1, OPCODE+RD mirrored from query
-    buf[3] = 0x80 | (queryBytes[3] & 0x10) | 0x02; // RA=1, CD mirrored, SERVFAIL rcode=2
+    buf[3] = 0x80 | (queryBytes[3] & 0x10) | rcode; // RA=1, CD mirrored, rcode
     if (!truncated) { buf[4] = queryBytes[4]; buf[5] = queryBytes[5]; } // QDCOUNT
     buf.set(queryBytes.subarray(12, 12 + questionLen), 12);
     return buf;
@@ -1526,7 +2066,7 @@ export function injectEdeToResponse(buf, infoCode, extraText = "") {
     // Don't add a duplicate EDE
     if (opt.options.some(o => o.code === 15)) return buf;
     const newOpts = [...opt.options, edeOpt];
-    return replaceOpt(buf, opt, buildOptRecord(opt.doBit, newOpts));
+    return replaceOpt(buf, opt, buildOptRecord(opt.doBit, newOpts, opt.extRcode));
   }
   return appendOpt(buf, buildOptRecord(false, [edeOpt]));
 }
@@ -1535,22 +2075,73 @@ export function injectEdeToResponse(buf, infoCode, extraText = "") {
 // Blocked response builders
 // ---------------------------------------------------------------------------
 
+// Synthesized SOA for NXDOMAIN and NODATA blocked responses. The proxy does
+// not know the real zone, and the .invalid names (RFC 6761) cannot resolve. Its TTL and MINIMUM are both the
+// blocked TTL, so a client caches the negative answer for exactly that long
+// (RFC 2308 Section 5: the lesser of the two).
+const BLOCKED_SOA_MNAME = "ns.dnsieve.invalid.";
+const BLOCKED_SOA_RNAME = "hostmaster.dnsieve.invalid.";
+const BLOCKED_SOA_TIMERS = [1, 3600, 600, 86400]; // serial refresh retry expire
+
+/** Default TTL of a blocked reply (CLIENT_BLOCKED_CACHE_TTL_SECONDS). */
+export const DEFAULT_BLOCKED_TTL = 86400;
+
+/**
+ * RDATA of the synthesized SOA in JSON DoH text form.
+ *
+ * @param {number} minimum - The MINIMUM field (the blocked TTL)
+ * @returns {string}
+ */
+export function blockedSoaData(minimum) {
+  return `${BLOCKED_SOA_MNAME} ${BLOCKED_SOA_RNAME} ${BLOCKED_SOA_TIMERS.join(" ")} ${clampTtl(minimum)}`;
+}
+
+function encodeName(name) {
+  const bytes = [];
+  for (const label of name.split(".")) {
+    if (!label) continue;
+    const encoded = TEXT_ENCODER.encode(label);
+    bytes.push(encoded.length, ...encoded);
+  }
+  bytes.push(0);
+  return bytes;
+}
+
+const BLOCKED_SOA_NAMES = [...encodeName(BLOCKED_SOA_MNAME), ...encodeName(BLOCKED_SOA_RNAME)];
+
+// The synthesized SOA record, owned by the question name, with the given TTL
+// and MINIMUM.
+function blockedSoaRR(ttl, minimum = ttl) {
+  const rdata = [...BLOCKED_SOA_NAMES];
+  for (const v of [...BLOCKED_SOA_TIMERS, clampTtl(minimum)]) {
+    rdata.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+  }
+  const rr = new Uint8Array(12 + rdata.length);
+  rr.set([0xc0, 0x0c, 0x00, 0x06, 0x00, 0x01]); // owner: pointer to the question; SOA, IN
+  writeU32(rr, 6, clampTtl(ttl));
+  rr[10] = (rdata.length >> 8) & 0xff; rr[11] = rdata.length & 0xff;
+  rr.set(rdata, 12);
+  return rr;
+}
+
 /**
  * Build a DNS wire response for a blocked domain.
  *
  * Modes:
  *   "null"      - NOERROR with A=0.0.0.0 / AAAA=:: (Pi-hole NULL mode)
- *   "nxdomain"  - NXDOMAIN (rcode=3) with empty answer, no authority
- *   "nodata"    - NOERROR with empty answer section
+ *   "nxdomain"  - NXDOMAIN (rcode=3), empty answer, synthesized SOA authority
+ *   "nodata"    - NOERROR, empty answer, synthesized SOA authority
  *   "refused"   - REFUSED (rcode=5)
  *
  * @param {Uint8Array} queryBuf - Original DNS wire query (for ID and question copy)
  * @param {string} mode - Blocking mode
- * @param {object} [opts] - Optional: { edeText }
+ * @param {object} [opts] - Optional: { edeText, ttl }. ttl is the TTL of the
+ *   synthesized records and the SOA MINIMUM (default DEFAULT_BLOCKED_TTL).
  * @returns {Uint8Array}
  */
 export function buildBlockedResponse(queryBuf, mode, opts = {}) {
   if (!queryBuf || queryBuf.length < 12) return queryBuf;
+  const ttl = clampTtl(opts.ttl ?? DEFAULT_BLOCKED_TTL);
 
   const queryInfo = extractQueryNameType(queryBuf);
   const qtype = queryInfo ? queryInfo.qtype : 1;
@@ -1569,12 +2160,20 @@ export function buildBlockedResponse(queryBuf, mode, opts = {}) {
   let answerSection = new Uint8Array(0);
   let ancount = 0;
 
+  let authoritySection = new Uint8Array(0);
+  let nscount = 0;
+
   switch (mode) {
     case "nxdomain":
-      rcode = 3;
-      break;
     case "nodata":
-      rcode = 0;
+      rcode = mode === "nxdomain" ? 3 : 0;
+      // RFC 2308 Section 5: a negative answer carries the zone SOA so that
+      // downstream caches know how long to keep it. Owned by the question
+      // name, so there must be a question to point at.
+      if (qdcount > 0) {
+        authoritySection = blockedSoaRR(ttl);
+        nscount = 1;
+      }
       break;
     case "refused":
       rcode = 5;
@@ -1593,8 +2192,7 @@ export function buildBlockedResponse(queryBuf, mode, opts = {}) {
         answerSection[w++] = 0xc0; answerSection[w++] = 0x0c; // pointer to question name
         answerSection[w++] = 0x00; answerSection[w++] = 0x1c; // TYPE AAAA
         answerSection[w++] = 0x00; answerSection[w++] = 0x01; // CLASS IN
-        answerSection[w++] = 0x00; answerSection[w++] = 0x00;
-        answerSection[w++] = 0x00; answerSection[w++] = 0x00; // TTL=0; stamped by setTtlWire at egress
+        writeU32(answerSection, w, ttl); w += 4; // TTL
         answerSection[w++] = 0x00; answerSection[w++] = 0x10; // RDLENGTH=16
         // 16 zero bytes for ::
         ancount = 1;
@@ -1605,8 +2203,7 @@ export function buildBlockedResponse(queryBuf, mode, opts = {}) {
         answerSection[w++] = 0xc0; answerSection[w++] = 0x0c; // pointer to question name
         answerSection[w++] = 0x00; answerSection[w++] = 0x01; // TYPE A
         answerSection[w++] = 0x00; answerSection[w++] = 0x01; // CLASS IN
-        answerSection[w++] = 0x00; answerSection[w++] = 0x00;
-        answerSection[w++] = 0x00; answerSection[w++] = 0x00; // TTL=0; stamped by setTtlWire at egress
+        writeU32(answerSection, w, ttl); w += 4; // TTL
         answerSection[w++] = 0x00; answerSection[w++] = 0x04; // RDLENGTH=4
         // 4 zero bytes for 0.0.0.0
         ancount = 1;
@@ -1617,7 +2214,7 @@ export function buildBlockedResponse(queryBuf, mode, opts = {}) {
 
   // Build the response
   const headerSize = 12;
-  const buf = new Uint8Array(headerSize + questionSection.length + answerSection.length);
+  const buf = new Uint8Array(headerSize + questionSection.length + answerSection.length + authoritySection.length);
   // Header
   buf[0] = queryBuf[0]; buf[1] = queryBuf[1]; // copy DNS ID
   // RFC 1035 S4.1.1: OPCODE and RD bits MUST be copied from the request into the response.
@@ -1626,13 +2223,12 @@ export function buildBlockedResponse(queryBuf, mode, opts = {}) {
   buf[3] = 0x80 | (queryBuf[3] & 0x10) | (rcode & 0x0f); // RA=1, CD mirrored, rcode
   buf[4] = (qdcount >> 8) & 0xff; buf[5] = qdcount & 0xff;
   buf[6] = (ancount >> 8) & 0xff; buf[7] = ancount & 0xff;
-  buf[8] = 0x00; buf[9] = 0x00; // NSCOUNT=0
+  buf[8] = 0x00; buf[9] = nscount;
   buf[10] = 0x00; buf[11] = 0x00; // ARCOUNT=0
 
   buf.set(questionSection, headerSize);
-  if (answerSection.length > 0) {
-    buf.set(answerSection, headerSize + questionSection.length);
-  }
+  buf.set(answerSection, headerSize + questionSection.length);
+  buf.set(authoritySection, headerSize + questionSection.length + answerSection.length);
 
   // Inject EDE if requested
   if (opts.edeText) {

@@ -5,7 +5,7 @@
 // Unit tests for cache key construction and cache TTL helpers (src/cache.js)
 
 import { describe, it, expect, vi } from "vitest";
-import { buildCacheKey, putCache, computeClientTtl, shouldRenewCache } from "../../src/cache.js";
+import { buildCacheKey, putCache, cacheLifetime, shouldRenewCache } from "../../src/cache.js";
 import { buildDnsResponse } from "../../src/dns.js";
 
 // ---------------------------------------------------------------------------
@@ -142,7 +142,7 @@ describe("buildCacheKey - wire POST", () => {
 // ---------------------------------------------------------------------------
 
 describe("putCache", () => {
-  it("writes normal response with worker normal TTL headers", async () => {
+  it("writes the lifetime it is given into the cache headers", async () => {
     const cache = { put: vi.fn(async () => {}) };
     const key = new Request("https://doh-cache.internal/aabbcc/json/example.com/A");
     const resp = new Response(JSON.stringify({ ok: true }), {
@@ -150,7 +150,7 @@ describe("putCache", () => {
       headers: { "Content-Type": "application/dns-json" },
     });
 
-    await putCache(cache, key, resp, false);
+    await putCache(cache, key, resp, 1800);
 
     expect(cache.put).toHaveBeenCalledTimes(1);
     const [calledKey, cachedResp] = cache.put.mock.calls[0];
@@ -160,7 +160,7 @@ describe("putCache", () => {
     expect(cachedResp.status).toBe(200);
   });
 
-  it("writes blocked response with worker blocked TTL headers", async () => {
+  it("writes a long lifetime unchanged", async () => {
     const cache = { put: vi.fn(async () => {}) };
     const key = new Request("https://doh-cache.internal/aabbcc/json/blocked.example/A");
     const resp = new Response(JSON.stringify({ Status: 0 }), {
@@ -168,12 +168,19 @@ describe("putCache", () => {
       headers: { "Content-Type": "application/dns-json" },
     });
 
-    await putCache(cache, key, resp, true);
+    await putCache(cache, key, resp, 86400);
 
     expect(cache.put).toHaveBeenCalledTimes(1);
     const [, cachedResp] = cache.put.mock.calls[0];
     expect(cachedResp.headers.get("cache-control")).toBe("public, max-age=86400");
     expect(cachedResp.headers.get("x-worker-cache-ttl")).toBe("86400");
+  });
+
+  it.each([0, -5, NaN, 0.5])("skips the write for a lifetime of %s", async (ttl) => {
+    const cache = { put: vi.fn(async () => {}) };
+    const key = new Request("https://doh-cache.internal/aabbcc/json/example.com/A");
+    await putCache(cache, key, new Response("{}"), ttl);
+    expect(cache.put).not.toHaveBeenCalled();
   });
 
   it("swallows cache.put errors to avoid breaking request flow", async () => {
@@ -185,67 +192,53 @@ describe("putCache", () => {
     const key = new Request("https://doh-cache.internal/aabbcc/json/example.com/A");
     const resp = new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
 
-    await expect(putCache(cache, key, resp, false)).resolves.toBeUndefined();
+    await expect(putCache(cache, key, resp, 1800)).resolves.toBeUndefined();
     expect(cache.put).toHaveBeenCalledTimes(1);
   });
 });
 
 // ---------------------------------------------------------------------------
-// computeClientTtl
+// cacheLifetime (edge cache lifetime)
 // ---------------------------------------------------------------------------
 
-describe("computeClientTtl", () => {
-  it("uses configured normal TTL when no DNS records are present", () => {
-    const result = { wire: false, json: { Status: 0 } };
-    expect(computeClientTtl(result, false)).toBe(1800);
+describe("cacheLifetime", () => {
+  it("uses the server floor when no DNS records are present", () => {
+    expect(cacheLifetime({ wire: false, json: { Status: 0 } }, false)).toBe(1800);
+    expect(cacheLifetime({ wire: false, json: null }, false)).toBe(1800);
   });
 
   // A block is a policy verdict, not a property of the record, so the upstream
-  // record TTL must not cap it. Previously the upstream's own short TTL on a
-  // blocked reply (commonly 60s) made CLIENT_BLOCKED_CACHE_TTL_SECONDS
-  // unreachable, so every blocked lookup went back over the network even though
-  // this worker serves the same verdict from its edge cache for a full day.
-  it("uses the configured blocked TTL regardless of the upstream record TTL", () => {
-    const result = {
-      wire: false,
-      json: {
-        Status: 0,
-        Answer: [{ TTL: 120, data: "0.0.0.0" }],
-      },
-    };
-    expect(computeClientTtl(result, true)).toBe(86400);
-  });
-
-  it("still honours a lower configured blocked TTL", () => {
+  // record TTL (commonly 60s on a blocked reply) must not shorten it.
+  it("uses the blocked lifetime regardless of the upstream record TTL", () => {
     const result = { wire: false, json: { Status: 0, Answer: [{ TTL: 120, data: "0.0.0.0" }] } };
-    const cfg = {
-      CLIENT_BLOCKED_CACHE_TTL_SECONDS: 600,
-      CLIENT_CACHE_TTL_SECONDS: 1800,
-      MIN_CACHE_TTL_FLOOR: 60,
-    };
-    expect(computeClientTtl(result, true, cfg)).toBe(600);
+    expect(cacheLifetime(result, true)).toBe(86400);
   });
 
-  it("floors the blocked TTL at MIN_CACHE_TTL_FLOOR", () => {
+  it("honours a lower configured blocked lifetime", () => {
     const result = { wire: false, json: { Status: 0, Answer: [{ TTL: 120, data: "0.0.0.0" }] } };
-    const cfg = {
-      CLIENT_BLOCKED_CACHE_TTL_SECONDS: 5,
-      CLIENT_CACHE_TTL_SECONDS: 1800,
-      MIN_CACHE_TTL_FLOOR: 60,
-    };
-    expect(computeClientTtl(result, true, cfg)).toBe(60);
+    const cfg = { WORKER_BLOCKED_CACHE_TTL_SECONDS: 600, WORKER_CACHE_TTL_SECONDS: 1800 };
+    expect(cacheLifetime(result, true, cfg)).toBe(600);
   });
 
-  it("still caps a NON-blocked result at the upstream record TTL", () => {
-    const result = { wire: false, json: { Status: 0, Answer: [{ TTL: 120, data: "1.2.3.4" }] } };
-    // Record TTL 120 is below the 600s floor, so the floor wins.
-    expect(computeClientTtl(result, false)).toBe(600);
+  it("raises a short record TTL to the server floor", () => {
+    const result = { wire: false, json: { Status: 0, Answer: [{ TTL: 60, data: "1.2.3.4" }] } };
+    expect(cacheLifetime(result, false)).toBe(1800);
+    expect(cacheLifetime({ wire: true, raw: buildDnsResponse("short.example.", "1.2.3.4", 1) }, false)).toBe(1800);
   });
 
-  it("applies MIN_CACHE_TTL_FLOOR for very small wire TTL values", () => {
-    const raw = buildDnsResponse("short.example.", "1.2.3.4", 1);
-    const result = { wire: true, raw };
-    expect(computeClientTtl(result, false)).toBe(600);
+  it("keeps a record TTL above the server floor", () => {
+    expect(cacheLifetime({ wire: true, raw: buildDnsResponse("long.example.", "1.2.3.4", 86400) }, false)).toBe(86400);
+  });
+
+  it("follows a configured server floor, including 0", () => {
+    const result = { wire: false, json: { Status: 0, Answer: [{ TTL: 60, data: "1.2.3.4" }] } };
+    expect(cacheLifetime(result, false, { WORKER_CACHE_TTL_SECONDS: 300 })).toBe(300);
+    expect(cacheLifetime(result, false, { WORKER_CACHE_TTL_SECONDS: 0 })).toBe(60);
+  });
+
+  it("uses the Authority TTL when Answer is absent", () => {
+    const result = { wire: false, json: { Status: 3, Authority: [{ TTL: 3600 }] } };
+    expect(cacheLifetime(result, false)).toBe(3600);
   });
 });
 
@@ -325,47 +318,6 @@ describe("buildCacheKey - normalisation", () => {
   it("method on cache Request is always GET", () => {
     const key = buildCacheKey("aabbcc", makeUrl("?name=example.com&type=A"), null);
     expect(key.method).toBe("GET");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// computeClientTtl - additional coverage
-// ---------------------------------------------------------------------------
-
-describe("computeClientTtl - additional coverage", () => {
-  it("returns blocked TTL when no DNS records and blocked=true", () => {
-    const result = { wire: false, json: null };
-    const ttl = computeClientTtl(result, true);
-    // CLIENT_BLOCKED_CACHE_TTL_SECONDS = 86400
-    expect(ttl).toBe(86400);
-  });
-
-  it("caps wire TTL at CLIENT_CACHE_TTL_SECONDS for normal result", () => {
-    const raw = buildDnsResponse("example.com.", "1.2.3.4", 999999);
-    const result = { wire: true, raw };
-    const ttl = computeClientTtl(result, false);
-    expect(ttl).toBeLessThanOrEqual(1800);
-  });
-
-  it("uses Authority TTL when Answer is absent", () => {
-    const result = {
-      wire: false,
-      json: {
-        Status: 3,
-        Authority: [{ TTL: 120 }],
-      },
-    };
-    const ttl = computeClientTtl(result, false);
-    expect(ttl).toBe(600);
-  });
-
-  it("applies floor to 0-TTL DNS record", () => {
-    const result = {
-      wire: false,
-      json: { Answer: [{ TTL: 0 }] },
-    };
-    const ttl = computeClientTtl(result, false);
-    expect(ttl).toBeGreaterThanOrEqual(60);
   });
 });
 
@@ -555,7 +507,7 @@ describe("putCache - X-Cache-Inserted-At header", () => {
     const resp = new Response("{}", { status: 200, headers: { "Content-Type": "application/dns-json" } });
 
     const before = Math.floor(Date.now() / 1000);
-    await putCache(cache, key, resp, false);
+    await putCache(cache, key, resp, 1800);
     const after  = Math.floor(Date.now() / 1000);
 
     const [, storedResp] = cache.put.mock.calls[0];
@@ -569,7 +521,7 @@ describe("putCache - X-Cache-Inserted-At header", () => {
     const key  = new Request("https://doh-cache.internal/000000/json/test.example/A");
     const resp = new Response("{}", { status: 200, headers: { "Content-Type": "application/dns-json" } });
 
-    await putCache(cache, key, resp, false);
+    await putCache(cache, key, resp, 1800);
 
     const [, storedResp] = cache.put.mock.calls[0];
     const ts = Number(storedResp.headers.get("x-cache-inserted-at"));

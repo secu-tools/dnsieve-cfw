@@ -75,6 +75,14 @@ describe("RFC 5001 - NSID response injection", () => {
     expect(withNsid.length).toBeGreaterThan(resp.length);
   });
 
+  it("encodes a non-ASCII NSID value as UTF-8", () => {
+    const resp = buildDnsResponse("example.com", "1.2.3.4", 300);
+    const withNsid = injectNsidToResponse(resp, "caf\u00e9");
+    // The NSID option is the whole OPT RDATA: code(2) len(2) data.
+    const data = withNsid.subarray(resp.length + 11 + 4);
+    expect(Array.from(data)).toEqual([0x63, 0x61, 0x66, 0xc3, 0xa9]);
+  });
+
   it("returns original buffer for empty nsidValue", () => {
     const resp = buildDnsResponse("example.com", "1.2.3.4", 300);
     const result = injectNsidToResponse(resp, "");

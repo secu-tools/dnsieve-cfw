@@ -16,13 +16,16 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "lint": "eslint src"
+    "test:live": "vitest run --config vitest.live.config.js"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.4.10",
-    "@cloudflare/workers-types": "^5.20261029.1",
-    "@vitest/coverage-istanbul": "^5.0.5",
-    "vitest": "^5.0.5",
-    "wrangler": "^4.155.0"
+    "@cloudflare/vitest-plugin": "^1.10.2",
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.170.0"
+  },
+  "overrides": {
+    "ws": "^8.23.1"
   }
 }

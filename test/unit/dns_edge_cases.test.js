@@ -10,7 +10,6 @@ import {
   readDnsName,
   skipName,
   extractQueryNameType,
-  inspectWireResponse,
   wireToJson,
   parseRdata,
   buildDnsQuery,
@@ -20,12 +19,20 @@ import {
   normalizeType,
   extractMinTtl,
   extractMinTtlWire,
-  isBlockedOrNxdomain,
-  isServerFailure,
   buildEcsOption,
   stripDnssecFromWire,
   stripDnssecFromJson,
 } from "../../src/dns.js";
+import { inspectWireResponse } from "../../src/signals.js";
+import { wireReply } from "../helpers/wire.js";
+
+// The JSON reply verdicts, under the default block signals.
+// Classifies the wire reply that a JSON-form answer describes (see
+// test/helpers/wire.js); upstream replies are always wire format.
+const inspectAnswer = (json, signals = null) =>
+  inspectWireResponse(wireReply(json, buildDnsQueryWithDo("example.com", 1, 0, true)), signals);
+const jsonServfail = (json) => inspectAnswer(json).servfail;
+const jsonBlocked = (json) => inspectAnswer(json).blocked;
 
 // ---------------------------------------------------------------------------
 // readDnsName compression pointer edge cases
@@ -130,9 +137,9 @@ describe("extractQueryNameType - malformed inputs", () => {
 // ---------------------------------------------------------------------------
 
 describe("inspectWireResponse - boundary conditions", () => {
-  it("returns safe defaults for buffer shorter than 4 bytes", () => {
-    expect(inspectWireResponse(new Uint8Array(0))).toEqual({ blocked: false, servfail: false });
-    expect(inspectWireResponse(new Uint8Array(3))).toEqual({ blocked: false, servfail: false });
+  it("treats a buffer shorter than a DNS header as a failed upstream", () => {
+    expect(inspectWireResponse(new Uint8Array(0))).toMatchObject({ blocked: false, servfail: true });
+    expect(inspectWireResponse(new Uint8Array(3))).toMatchObject({ blocked: false, servfail: true });
   });
 
   it("detects SERVFAIL (rcode=2)", () => {
@@ -143,6 +150,7 @@ describe("inspectWireResponse - boundary conditions", () => {
 
   it("detects block: NXDOMAIN with nscount=0", () => {
     const buf = new Uint8Array(12);
+    buf[2] = 0x81; // QR=1, RD=1
     buf[3] = 0x03; // rcode=3 (NXDOMAIN)
     buf[8] = 0; buf[9] = 0; // nscount=0
     expect(inspectWireResponse(buf).blocked).toBe(true);
@@ -150,6 +158,7 @@ describe("inspectWireResponse - boundary conditions", () => {
 
   it("does not flag legitimate NXDOMAIN (nscount > 0)", () => {
     const buf = new Uint8Array(12);
+    buf[2] = 0x81; // QR=1, RD=1
     buf[3] = 0x03; // rcode=3
     buf[8] = 0; buf[9] = 1; // nscount=1
     expect(inspectWireResponse(buf).blocked).toBe(false);
@@ -254,58 +263,58 @@ describe("TTL extraction edge cases", () => {
 
 describe("isBlockedOrNxdomain - edge cases", () => {
   it("returns true for NXDOMAIN with Authority=null", () => {
-    expect(isBlockedOrNxdomain({ Status: 3, Authority: null })).toBe(true);
+    expect(jsonBlocked({ Status: 3, Authority: null })).toBe(true);
   });
 
   it("returns true for NXDOMAIN with Authority=undefined", () => {
-    expect(isBlockedOrNxdomain({ Status: 3 })).toBe(true);
+    expect(jsonBlocked({ Status: 3 })).toBe(true);
   });
 
   it("returns false for NXDOMAIN with SOA in Authority", () => {
-    expect(isBlockedOrNxdomain({
+    expect(jsonBlocked({
       Status: 3,
       Authority: [{ name: "example.com.", type: 6, TTL: 300, data: "ns1.example.com. admin.example.com. 1 3600 900 604800 86400" }],
     })).toBe(false);
   });
 
   it("returns true for A=0.0.0.0", () => {
-    expect(isBlockedOrNxdomain({
+    expect(jsonBlocked({
       Status: 0,
       Answer: [{ type: 1, data: "0.0.0.0" }],
     })).toBe(true);
   });
 
   it("returns true for AAAA=::", () => {
-    expect(isBlockedOrNxdomain({
+    expect(jsonBlocked({
       Status: 0,
       Answer: [{ type: 28, data: "::" }],
     })).toBe(true);
   });
 
   it("returns true for AAAA=::0", () => {
-    expect(isBlockedOrNxdomain({
+    expect(jsonBlocked({
       Status: 0,
       Answer: [{ type: 28, data: "::0" }],
     })).toBe(true);
   });
 
   it("returns false for normal NOERROR response", () => {
-    expect(isBlockedOrNxdomain({
+    expect(jsonBlocked({
       Status: 0,
       Answer: [{ type: 1, data: "93.184.216.34" }],
     })).toBe(false);
   });
 
   it("returns false for SERVFAIL", () => {
-    expect(isBlockedOrNxdomain({ Status: 2 })).toBe(false);
+    expect(jsonBlocked({ Status: 2 })).toBe(false);
   });
 
   it("isServerFailure returns true for Status=2", () => {
-    expect(isServerFailure({ Status: 2 })).toBe(true);
+    expect(jsonServfail({ Status: 2 })).toBe(true);
   });
 
   it("isServerFailure returns false for Status=0", () => {
-    expect(isServerFailure({ Status: 0 })).toBe(false);
+    expect(jsonServfail({ Status: 0 })).toBe(false);
   });
 });
 

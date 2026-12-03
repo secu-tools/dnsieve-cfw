@@ -36,7 +36,7 @@ describe("getConfig - invalid environment bindings", () => {
     const cfg = getConfig({
       MIN_WAIT_MS: "a", UPSTREAM_TIMEOUT_MS: "b", MIN_CACHE_TTL_FLOOR: "c",
       WORKER_CACHE_TTL_SECONDS: "d", WORKER_BLOCKED_CACHE_TTL_SECONDS: "e",
-      CLIENT_CACHE_TTL_SECONDS: "f", CLIENT_BLOCKED_CACHE_TTL_SECONDS: "g",
+      MIN_NEGATIVE_TTL: "f", CLIENT_BLOCKED_CACHE_TTL_SECONDS: "g",
       MAX_DNS_MESSAGE_SIZE: "h", CACHE_RENEW_PERCENT: "i",
     });
     for (const [k, v] of Object.entries(cfg)) {
@@ -73,38 +73,56 @@ describe("getConfig - invalid environment bindings", () => {
 });
 
 describe("getConfig - UPSTREAM_SERVERS parsing", () => {
-  it("invalid JSON falls back to module defaults", () => {
-    const cfg = getConfig({ UPSTREAM_SERVERS: "not json" });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
-    expect(cfg.UPSTREAM_COUNT).toBe(UPSTREAM_SERVERS.length);
-  });
-
-  it("empty JSON array produces 0 upstreams", () => {
-    const cfg = getConfig({ UPSTREAM_SERVERS: "[]" });
+  // A value that is set but unusable is a config error (HTTP 500), never a
+  // silent switch to the built-in resolvers.
+  const rejected = (value, pattern) => {
+    const cfg = getConfig({ UPSTREAM_SERVERS: value });
     expect(cfg.UPSTREAM_SERVERS).toEqual([]);
     expect(cfg.UPSTREAM_COUNT).toBe(0);
+    expect(cfg.CONFIG_ERRORS).toHaveLength(1);
+    expect(cfg.CONFIG_ERRORS[0]).toMatch(pattern);
+  };
+
+  it("invalid JSON is a config error", () => {
+    rejected("not json", /^UPSTREAM_SERVERS is not valid JSON/);
   });
 
-  it("JSON object (not array) falls back to defaults", () => {
-    // Previously: a JSON object was accepted and servers.length was undefined.
-    // After fix: non-array values fall back to module defaults.
-    const cfg = getConfig({ UPSTREAM_SERVERS: '{"a":"b"}' });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
-    expect(cfg.UPSTREAM_COUNT).toBe(UPSTREAM_SERVERS.length);
+  it("a trailing comma is a config error", () => {
+    rejected('["https://dns.example.com/dns-query",]', /^UPSTREAM_SERVERS is not valid JSON/);
+  });
+
+  it("an empty JSON array is a config error", () => {
+    rejected("[]", /^no upstream servers configured/);
+  });
+
+  it("a JSON object (not array) is a config error", () => {
+    rejected('{"a":"b"}', /must be a JSON array/);
+  });
+
+  it("JSON null is a config error", () => {
+    expect(() => getConfig({ UPSTREAM_SERVERS: "null" })).not.toThrow();
+    rejected("null", /must be a JSON array/);
+  });
+
+  it("an unset or blank binding uses the built-in list", () => {
+    for (const value of [undefined, null, "", "   "]) {
+      const cfg = getConfig({ UPSTREAM_SERVERS: value });
+      expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
+      expect(cfg.CONFIG_ERRORS).toEqual([]);
+    }
   });
 
   it("single-element array", () => {
     const cfg = getConfig({ UPSTREAM_SERVERS: '["https://dns.example.com/dns-query"]' });
     expect(cfg.UPSTREAM_SERVERS).toEqual(["https://dns.example.com/dns-query"]);
     expect(cfg.UPSTREAM_COUNT).toBe(1);
+    expect(cfg.CONFIG_ERRORS).toEqual([]);
   });
 
-  it("null JSON string falls back to defaults (null is not an array)", () => {
-    // Previously: JSON.parse("null") returned null and servers.length threw.
-    // After fix: non-array parsed values fall back to module defaults gracefully.
-    const cfg = getConfig({ UPSTREAM_SERVERS: "null" });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS);
-    expect(cfg.UPSTREAM_COUNT).toBe(UPSTREAM_SERVERS.length);
+  it("accepts a binding that is already an array (a TOML array in [vars])", () => {
+    const cfg = getConfig({ UPSTREAM_SERVERS: ["https://dns.example.com/dns-query"] });
+    expect(cfg.UPSTREAM_SERVERS).toEqual(["https://dns.example.com/dns-query"]);
+    expect(cfg.CONFIG_ERRORS).toEqual([]);
   });
 });
 
@@ -152,7 +170,7 @@ describe("getConfig - all fields have defaults when env is empty", () => {
     expect(typeof cfg.MIN_CACHE_TTL_FLOOR).toBe("number");
     expect(typeof cfg.WORKER_CACHE_TTL_SECONDS).toBe("number");
     expect(typeof cfg.WORKER_BLOCKED_CACHE_TTL_SECONDS).toBe("number");
-    expect(typeof cfg.CLIENT_CACHE_TTL_SECONDS).toBe("number");
+    expect(typeof cfg.MIN_NEGATIVE_TTL).toBe("number");
     expect(typeof cfg.CLIENT_BLOCKED_CACHE_TTL_SECONDS).toBe("number");
     expect(Array.isArray(cfg.UPSTREAM_SERVERS)).toBe(true);
     expect(typeof cfg.UPSTREAM_COUNT).toBe("number");

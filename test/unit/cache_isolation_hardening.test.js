@@ -14,6 +14,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { buildCacheKey } from "../../src/cache.js";
 import { makeFakeCache, dispatch } from "../helpers/worker.js";
+import { wireReplyResponse, sentQuery, describeQuery } from "../helpers/wire.js";
 
 const ONE = JSON.stringify(["https://u1.example.com/dns-query"]);
 const jsonGet = (qs) => new Request(`https://w.example.com/dns-query?${qs}`,
@@ -54,13 +55,14 @@ describe("lossy Unicode folding cannot collapse distinct names onto one key", ()
 
   it("a mutated name does not answer for the real one end to end", async () => {
     const asked = [];
-    globalThis.fetch = vi.fn(async (u) => {
-      const n = new URL(u.toString()).searchParams.get("name");
+    globalThis.fetch = vi.fn(async (u, init) => {
+      const query = sentQuery(u, init);
+      const n = describeQuery(query).name;
       asked.push(n);
-      return new Response(JSON.stringify({
-        Status: 0, Question: [{ name: `${n}.`, type: 1 }],
+      return wireReplyResponse({
+        Status: 0,
         Answer: [{ name: `${n}.`, type: 1, TTL: 300, data: n.includes("\u00AD") ? "6.6.6.6" : "1.1.1.1" }],
-      }), { headers: { "Content-Type": "application/dns-json" } });
+      }, query);
     });
     const cache = makeFakeCache();
     const env = { UPSTREAM_SERVERS: ONE };
@@ -75,16 +77,17 @@ describe("lossy Unicode folding cannot collapse distinct names onto one key", ()
 });
 
 describe("the upstream is asked exactly what the JSON key records", () => {
-  const jsonUpstream = (body) => vi.fn(async () => new Response(JSON.stringify(body),
-    { headers: { "Content-Type": "application/dns-json" } }));
+  // JSON clients are asked upstream over wire format (buildJsonWireQuery).
+  const jsonUpstream = (body) => vi.fn(async (u, init) => wireReplyResponse(body, sentQuery(u, init)));
+  const asked = (call = 0) => describeQuery(sentQuery(...globalThis.fetch.mock.calls[call]));
 
   it("forwards the canonical name, type and cd rather than the client's spelling", async () => {
     globalThis.fetch = jsonUpstream({ Status: 0, Answer: [] });
     // "M" + U+00DC + "nchen.DE." with a lower-case type and a spelled-out cd.
     await dispatch(jsonGet("name=M%C3%9Cnchen.DE.&type=aaaa&cd=true"), { env: { UPSTREAM_SERVERS: ONE } });
 
-    const p = new URL(globalThis.fetch.mock.calls[0][0].toString()).searchParams;
-    expect([p.get("name"), p.get("type"), p.get("cd")]).toEqual(["xn--mnchen-3ya.de", "AAAA", "1"]);
+    const q = asked();
+    expect([q.name, q.qtype, q.cd]).toEqual(["xn--mnchen-3ya.de", 28, true]);
   });
 
   it("?cd=true is mirrored into a synthesised response like ?cd=1", async () => {
@@ -100,24 +103,34 @@ describe("the upstream is asked exactly what the JSON key records", () => {
   });
 });
 
-describe("forwarded ECS answers stay out of the shared cache", () => {
-  const ecsUpstream = () => vi.fn(async (u) => {
-    const sub = new URL(u.toString()).searchParams.get("edns_client_subnet");
-    return new Response(JSON.stringify({
-      Status: 0, Question: [{ name: "cdn.example.com.", type: 1 }],
-      Answer: [{ name: "cdn.example.com.", type: 1, TTL: 300, data: sub ? "203.0.113.9" : "9.9.9.9" }],
-    }), { headers: { "Content-Type": "application/dns-json" } });
+describe("forwarded ECS answers are cached per subnet", () => {
+  const ecsUpstream = () => vi.fn(async (u, init) => {
+    const query = sentQuery(u, init);
+    return wireReplyResponse({
+      Status: 0,
+      Answer: [{ name: "cdn.example.com.", type: 1, TTL: 300, data: describeQuery(query).ecs ? "203.0.113.9" : "9.9.9.9" }],
+    }, query);
   });
+  const sentEcs = () => describeQuery(sentQuery(...globalThis.fetch.mock.calls[0])).ecs;
 
-  it("does not cache an answer produced for one client's subnet", async () => {
+  it("caches an answer under the client's subnet and serves it to that subnet only", async () => {
     globalThis.fetch = ecsUpstream();
     const cache = makeFakeCache();
     const env = { UPSTREAM_SERVERS: ONE, PRIVACY_ECS_MODE: "forward" };
 
-    await dispatch(jsonGet("name=cdn.example.com&type=A&edns_client_subnet=203.0.113.0/24"),
-      { cache, env });
+    await dispatch(jsonGet("name=cdn.example.com&type=A&edns_client_subnet=1.2.3.0/24"), { cache, env });
+    expect(cache.store.size).toBe(1);
+    // Host bits are cleared before forwarding and keying.
+    expect(sentEcs()).toBe("1.2.3.0/24");
 
-    expect(cache.store.size).toBe(0);
+    // Same /24, different host bits: a cache hit.
+    const same = await dispatch(jsonGet("name=cdn.example.com&type=A&edns_client_subnet=1.2.3.77/24"), { cache, env });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect((await same.response.json()).Answer[0].data).toBe("203.0.113.9");
+
+    // Another subnet goes upstream again.
+    await dispatch(jsonGet("name=cdn.example.com&type=A&edns_client_subnet=5.6.7.0/24"), { cache, env });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   });
 
   it("a later client without ECS is not served the first client's subnet answer", async () => {
@@ -125,11 +138,34 @@ describe("forwarded ECS answers stay out of the shared cache", () => {
     const cache = makeFakeCache();
     const env = { UPSTREAM_SERVERS: ONE, PRIVACY_ECS_MODE: "forward" };
 
-    await dispatch(jsonGet("name=cdn.example.com&type=A&edns_client_subnet=203.0.113.0/24"),
+    await dispatch(jsonGet("name=cdn.example.com&type=A&edns_client_subnet=1.2.3.0/24"),
       { cache, env });
     const { response } = await dispatch(jsonGet("name=cdn.example.com&type=A"), { cache, env });
 
     expect((await response.json()).Answer[0].data).toBe("9.9.9.9");
+  });
+
+  it.each(["192.168.1.0/24", "10.0.0.0/8", "203.0.113.0/24", "fd00::/48", "not-a-subnet"])(
+    "does not forward the non-public subnet %s, and shares the plain answer", async (subnet) => {
+      globalThis.fetch = ecsUpstream();
+      const cache = makeFakeCache();
+      const env = { UPSTREAM_SERVERS: ONE, PRIVACY_ECS_MODE: "forward" };
+
+      const { response } = await dispatch(
+        jsonGet(`name=cdn.example.com&type=A&edns_client_subnet=${encodeURIComponent(subnet)}`), { cache, env });
+      expect(sentEcs()).toBe(null);
+      expect((await response.json()).Answer[0].data).toBe("9.9.9.9");
+
+      // Keyed like a query without ECS: the next plain query is a hit.
+      await dispatch(jsonGet("name=cdn.example.com&type=A"), { cache, env });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
+  it("forwards a /0, which asks for no subnet to be used (RFC 7871 Section 7.1.2)", async () => {
+    globalThis.fetch = ecsUpstream();
+    await dispatch(jsonGet("name=cdn.example.com&type=A&edns_client_subnet=0.0.0.0/0"),
+      { env: { UPSTREAM_SERVERS: ONE, PRIVACY_ECS_MODE: "forward" } });
+    expect(sentEcs()).toBe("0.0.0.0/0");
   });
 
   it("strip mode (the default) still caches normally", async () => {
