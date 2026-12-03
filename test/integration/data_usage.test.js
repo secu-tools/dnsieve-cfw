@@ -47,12 +47,16 @@ const RENEW_ENV = {
 };
 
 // Rewinds a cached entry's insertion timestamp so it looks `seconds` old.
+// Back-dates the cached entry and stops the clock, so a second boundary
+// passing before the next request cannot shift the TTLs a test expects.
 async function ageCacheEntry(cache, seconds) {
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now);
   const key = [...cache.store.keys()][0];
   const stored = cache.store.get(key);
   const body = await stored.arrayBuffer();
   const headers = new Headers(stored.headers);
-  headers.set("x-cache-inserted-at", String(Math.floor(Date.now() / 1000) - seconds));
+  headers.set("x-cache-inserted-at", String(Math.floor(now / 1000) - seconds));
   cache.store.set(key, new Response(body, { status: 200, headers }));
 }
 
