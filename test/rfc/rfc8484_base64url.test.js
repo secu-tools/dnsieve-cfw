@@ -107,11 +107,13 @@ describe("RFC 8484 GET ?dns= through the worker", () => {
     });
   }
 
-  it("accepts a percent-encoded padding (%3D)", async () => {
-    const { url } = query(1);
-    upstreamOk();
-    expect((await get(url.replace("=", "%3D"))).status).toBe(200);
-  });
+  for (const padCount of [1, 2]) {
+    it(`accepts ${padCount} percent-encoded padding character(s) (%3D)`, async () => {
+      const { url } = query(padCount);
+      upstreamOk();
+      expect((await get(url.replace(/=/g, "%3D"))).status).toBe(200);
+    });
+  }
 
   const rejects = {
     "excess padding": () => query(1).url + "=",
