@@ -34,6 +34,7 @@ import {
   buildDnsQueryWithDo,
   buildDnsResponse,
   hasDoBit,
+  bytesToBase64url,
   stripDnssecFromWire,
   stripDnssecFromJson,
   extractQueryNameType,
@@ -168,6 +169,21 @@ describe("RFC 4035 SS.3.2.1 - Upstream always receives DO=1", () => {
     for (const body of capturedBodies) {
       expect(hasDoBit(body)).toBe(true);
     }
+  });
+
+  it("wire GET: upstream receives DO=1 even when client sent DO=0 query", async () => {
+    const sent = [];
+    globalThis.fetch = vi.fn(async (url, init) => {
+      const query = sentQuery(url, init);
+      sent.push(query);
+      return wireReplyResponse({ Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }] }, query);
+    });
+    const query = buildDnsQuery("example.com", 1);
+    await dispatch(new Request(`https://w.example.com/dns-query?dns=${bytesToBase64url(query)}`, {
+      headers: { Accept: "application/dns-message" },
+    }));
+    expect(sent.length).toBeGreaterThan(0);
+    for (const q of sent) expect(hasDoBit(q)).toBe(true);
   });
 
   it("wire POST: upstream still receives DO=1 when client explicitly sent DO=1", async () => {

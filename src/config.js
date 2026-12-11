@@ -167,6 +167,22 @@ function flag(value, fallback) {
 const UPSTREAM_CACHE = new Map();
 const UPSTREAM_CACHE_MAX = 8;
 
+// The upstream URL for a request: the first {PROFILE_ID} in the template is
+// replaced with the request's profile ID.
+export function buildUpstreamUrl(template, profileId) {
+  return template.replace("{PROFILE_ID}", profileId);
+}
+
+// RFC 8484 Section 5: DoH is used with the https URI scheme only. Checked on
+// the URL as buildUpstreamUrl fills it in; profile IDs are hex digits.
+function isHttpsUrl(address) {
+  try {
+    return new URL(buildUpstreamUrl(address, GENERAL_PROFILE_ID)).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 // Splits an upstream list into its URLs and their compiled block signals.
 // Every invalid entry is reported in errors; with any error the worker answers
 // HTTP 500 rather than run with signals the operator did not ask for.
@@ -179,6 +195,10 @@ function compileUpstreams(entries) {
     const address = entry.address;
     if (typeof address !== "string" || address === "") {
       errors.push(`upstream[${i}]: needs a URL string or an object with an "address" URL`);
+      return;
+    }
+    if (!isHttpsUrl(address)) {
+      errors.push(`upstream[${i}] ${address}: must be an https URL`);
       return;
     }
     let set = null;

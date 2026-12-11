@@ -1659,13 +1659,16 @@ function writeU32(buf, off, v) {
  *
  * @param {Uint8Array} buf - DNS wire response
  * @param {{ cap: number|null, floor: number, negMin: number, negMinimum: boolean }} policy
- * @returns {{ buf: Uint8Array, minTtl: number|null }} The shaped message (the
- *   input itself when nothing changed; the input is never written to) and the
- *   lowest TTL of the answer and authority sections after shaping, or null
+ * @returns {{ buf: Uint8Array, minTtl: number|null, soaMinimum: number|null }}
+ *   The shaped message (the input itself when nothing changed; the input is
+ *   never written to); the lowest TTL of the answer and authority sections
+ *   after shaping; and, when the answer section is empty, the lowest MINIMUM
+ *   of the authority SOAs after shaping (RFC 8484 Section 5.1). Each is null
  *   when there is none or the message cannot be parsed.
  */
 export function shapeTtlsWire(buf, policy) {
-  if (!buf || buf.length < 12) return { buf, minTtl: null };
+  const unparsed = { buf, minTtl: null, soaMinimum: null };
+  if (!buf || buf.length < 12) return unparsed;
   const cap = policy.cap == null ? null : Math.max(1, clampTtl(policy.cap));
   const floor = clampTtl(policy.floor || 0);
   const negMin = clampTtl(policy.negMin || 0);
@@ -1684,12 +1687,13 @@ export function shapeTtlsWire(buf, policy) {
       writeU32(out, at, v);
     };
     let minTtl = Infinity;
+    let soaMinimum = Infinity;
     for (let r = 0; r < ancount + nscount + arcount; r++) {
       off = skipName(buf, off);
-      if (off + 10 > buf.length) return { buf, minTtl: null };
+      if (off + 10 > buf.length) return unparsed;
       const rrtype = (buf[off] << 8) | buf[off + 1];
       const end = off + 10 + ((buf[off + 8] << 8) | buf[off + 9]);
-      if (end > buf.length) return { buf, minTtl: null };
+      if (end > buf.length) return unparsed;
       if (rrtype !== 41) {
         let ttl = readU32(buf, off + 4);
         if (cap !== null && ttl > cap) ttl = cap;
@@ -1699,28 +1703,41 @@ export function shapeTtlsWire(buf, policy) {
         write(off + 4, ttl);
         // MINIMUM is the last four octets of the SOA RDATA (RFC 1035 3.3.13);
         // the fixed fields alone take 20 octets after the two names.
-        if (negativeSoa && policy.negMinimum && end - (off + 10) >= 22 && readU32(buf, end - 4) < negMin) {
-          write(end - 4, negMin);
+        if (negativeSoa && end - (off + 10) >= 22) {
+          if (policy.negMinimum && readU32(buf, end - 4) < negMin) write(end - 4, negMin);
+          if (ancount === 0) soaMinimum = Math.min(soaMinimum, readU32(out, end - 4));
         }
         if (r < ancount + nscount && ttl < minTtl) minTtl = ttl;
       }
       off = end;
     }
-    return { buf: out, minTtl: minTtl === Infinity ? null : minTtl };
+    return {
+      buf: out,
+      minTtl: minTtl === Infinity ? null : minTtl,
+      soaMinimum: soaMinimum === Infinity ? null : soaMinimum,
+    };
   } catch {
-    return { buf, minTtl: null };
+    return unparsed;
   }
 }
 
 const DIGITS_ONLY_RE = /^[0-9]+$/;
 
-// The SOA data string with its last field, MINIMUM, raised to at least
-// value, or the string unchanged when that field is not a number.
-function raiseJsonSoaMinimum(data, value) {
+// The MINIMUM field (the last one) of an SOA data string, or null when it is
+// not a number.
+function jsonSoaMinimum(data) {
+  if (typeof data !== "string") return null;
   const t = data.trimEnd();
   const cut = t.lastIndexOf(" ") + 1;
   const last = t.slice(cut);
-  return cut > 0 && DIGITS_ONLY_RE.test(last) && Number(last) < value ? t.slice(0, cut) + value : data;
+  return cut > 0 && DIGITS_ONLY_RE.test(last) ? Number(last) : null;
+}
+
+// The SOA data string with its MINIMUM field replaced by value. Only called
+// once jsonSoaMinimum has read that field.
+function withJsonSoaMinimum(data, value) {
+  const t = data.trimEnd();
+  return t.slice(0, t.lastIndexOf(" ") + 1) + value;
 }
 
 /**
@@ -1729,16 +1746,20 @@ function raiseJsonSoaMinimum(data, value) {
  *
  * @param {object} json - Parsed JSON DoH response
  * @param {{ cap: number|null, floor: number, negMin: number, negMinimum: boolean }} policy
- * @returns {{ json: object, minTtl: number|null }} A new object (the input is
- *   not mutated) and the lowest Answer or Authority TTL after shaping.
+ * @returns {{ json: object, minTtl: number|null, soaMinimum: number|null }} A
+ *   new object (the input is not mutated), the lowest Answer or Authority TTL
+ *   after shaping and, when there are no answers, the lowest MINIMUM of the
+ *   Authority SOAs after shaping.
  */
 export function shapeTtlsJson(json, policy) {
-  if (!json || typeof json !== "object") return { json, minTtl: null };
+  if (!json || typeof json !== "object") return { json, minTtl: null, soaMinimum: null };
   const cap = policy.cap == null ? null : Math.max(1, clampTtl(policy.cap));
   const floor = clampTtl(policy.floor || 0);
   const negMin = clampTtl(policy.negMin || 0);
   const out = { ...json };
+  const noAnswers = !Array.isArray(json.Answer) || json.Answer.length === 0;
   let minTtl = Infinity;
+  let soaMinimum = Infinity;
   for (const section of ["Answer", "Authority", "Additional"]) {
     const rrs = out[section];
     if (!Array.isArray(rrs)) continue;
@@ -1750,14 +1771,23 @@ export function shapeTtlsJson(json, policy) {
       const shaped = { ...rr };
       if (section === "Authority" && rr.type === 6) {
         if (ttl < negMin) ttl = negMin;
-        if (policy.negMinimum && typeof rr.data === "string") shaped.data = raiseJsonSoaMinimum(rr.data, negMin);
+        let min = jsonSoaMinimum(rr.data);
+        if (min !== null && policy.negMinimum && min < negMin) {
+          shaped.data = withJsonSoaMinimum(rr.data, negMin);
+          min = negMin;
+        }
+        if (noAnswers && min !== null && min < soaMinimum) soaMinimum = min;
       }
       shaped.TTL = ttl;
       if (section !== "Additional" && ttl < minTtl) minTtl = ttl;
       return shaped;
     });
   }
-  return { json: out, minTtl: minTtl === Infinity ? null : minTtl };
+  return {
+    json: out,
+    minTtl: minTtl === Infinity ? null : minTtl,
+    soaMinimum: soaMinimum === Infinity ? null : soaMinimum,
+  };
 }
 
 // Returns the minimum TTL from a DNS wire response by scanning Answer + Authority RRs.

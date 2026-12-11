@@ -759,3 +759,32 @@ describe("queryUpstream - EDNS OPT stripping", () => {
     expect(result.raw.length).toBeLessThan(respWithCookie.length);
   });
 });
+// ---------------------------------------------------------------------------
+// Redirects (RFC 8484 Section 5: DoH uses https only)
+// ---------------------------------------------------------------------------
+
+describe("queryUpstream - redirects", () => {
+  const upstreamUrl = "https://u1.example.com/dns-query";
+  const post = () => queryUpstream(0, upstreamUrl, "POST", new URL("https://worker.example.com/dns-query"),
+    buildDnsQuery("example.com", 1), false);
+  const wireGet = () => queryUpstream(0, upstreamUrl, "GET", wireGetUrl("example.com"), null, false);
+
+  // A followed 307 or 308 keeps the method and body, so the query would go to
+  // the Location URL, an http:// one included, past the https-only check.
+  it.each([["POST", post], ["wire GET", wireGet]])("%s: never follows a redirect", async (_, send) => {
+    globalThis.fetch = vi.fn(async () => new Response(null, {
+      status: 307, headers: { Location: "http://plain.example.com/dns-query" },
+    }));
+    const result = await send();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(globalThis.fetch.mock.calls[0][1].redirect).toBe("manual");
+    expect(result.ok).toBe(false);
+  });
+
+  it.each([301, 302, 303, 308])("treats HTTP %i as a failed upstream", async (status) => {
+    globalThis.fetch = vi.fn(async () => new Response(null, {
+      status, headers: { Location: "https://elsewhere.example.com/dns-query" },
+    }));
+    expect((await post()).ok).toBe(false);
+  });
+});

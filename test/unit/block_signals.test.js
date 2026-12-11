@@ -484,6 +484,7 @@ describe("handler: per-upstream signals", () => {
     ["malformed JSON", '["https://u1.example/dns-query",]'],
     ["a JSON object", '{"address":"https://u1.example/dns-query"}'],
     ["an empty list", "[]"],
+    ["a plain http upstream", '["http://u1.example/dns-query"]'],
   ])("answers HTTP 500 for %s rather than using the built-in upstreams", async (_, value) => {
     globalThis.fetch = vi.fn();
     vi.spyOn(console, "error").mockImplementation(() => {});

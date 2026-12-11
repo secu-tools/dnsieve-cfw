@@ -133,7 +133,11 @@ UPSTREAM_SERVERS = '''[
 
 - The defaults are two public resolvers (Quad9 + Cloudflare); no account needed.
 - Entries are queried **in parallel**; results are selected in **priority order** (index 0 first).
-- An entry is a URL, or an object with an `address` and its own [block signals](#block-signals).
+- An entry is an `https://` URL, or an object with an `address` and its own
+  [block signals](#block-signals). Plain `http://` is rejected (RFC 8484 Section 5), and
+  redirects from an upstream are not followed.
+- Upstream certificates are always fully verified; Workers cannot skip verification or pin a
+  certificate.
 - `{PROFILE_ID}` in a URL is replaced at request time. For NextDNS, add this as the first entry:
   `{"address": "https://dns.nextdns.io/{PROFILE_ID}", "block_signals": ["ede:15", "ede:16", "ede:17", "null_ip"]}`
 - To override via the dashboard, set `UPSTREAM_SERVERS` to a JSON array string. An invalid
@@ -179,7 +183,8 @@ Suggested values:
 | `CACHE_RENEW_PERCENT` | `"10"` | Remaining-lifetime percentage that triggers a background refresh (`0` = off) |
 
 TTLs are set on each record in the response body, since OS-level DoH clients (such as
-iOS/macOS) ignore `Cache-Control`. `max-age` is the lowest TTL in the reply.
+iOS/macOS) ignore `Cache-Control`. `max-age` is the lowest TTL in the reply; for a reply
+with no answers, never above its SOA MINIMUM (RFC 8484 Section 5.1).
 
 - **Answers:** `max(upstream TTL, MIN_CACHE_TTL_FLOOR)`, capped on a cache hit at the time the
   entry has left.

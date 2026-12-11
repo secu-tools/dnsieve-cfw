@@ -6,12 +6,22 @@
 // the TTL for every client, MINIMUM only for clients that did not ask for
 // DNSSEC (MINIMUM is covered by the SOA's signature). The primitive is covered in
 // test/unit/client_ttl.test.js.
+//
+// RFC 8484 Section 5.1: for a reply with no answers and an authority SOA, the
+// HTTP freshness lifetime (Cache-Control max-age) must not exceed MINIMUM.
 
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { makeFakeCache, dispatch } from "../helpers/worker.js";
 import { buildDnsQuery, buildDnsQueryWithDo, buildDnsResponse, skipName } from "../../src/dns.js";
 
 const ONE = JSON.stringify(["https://u1.example.com/dns-query"]);
+
+const post = (body) => new Request("https://w.example.com/dns-query", {
+  method: "POST", headers: { "Content-Type": "application/dns-message" }, body,
+});
+const upstream = (reply) => vi.fn(async () => new Response(reply, {
+  headers: { "Content-Type": "application/dns-message" },
+}));
 
 // MINIMUM and TTL of each SOA in the authority section.
 function authoritySoas(buf) {
@@ -33,7 +43,7 @@ function authoritySoas(buf) {
 }
 
 // A reply whose authority SOA has the given TTL and MINIMUM (rcode 3 =
-// NXDOMAIN, 0 = NODATA).
+// NXDOMAIN, 0 = NODATA). minimum may be a list, one value per SOA.
 function negative(rcode, ttl, minimum, nscount = 1) {
   const buf = buildDnsResponse("missing.example.com", "", ttl, 3, nscount);
   buf[3] = (buf[3] & 0xf0) | rcode;
@@ -42,8 +52,9 @@ function negative(rcode, ttl, minimum, nscount = 1) {
   const soaLen = (buf.length - (skipName(buf, 12) + 4)) / nscount;
   for (let i = 1; i <= nscount; i++) {
     const m = buf.length - (nscount - i) * soaLen - 4;
-    buf[m] = (minimum >>> 24) & 0xff; buf[m + 1] = (minimum >>> 16) & 0xff;
-    buf[m + 2] = (minimum >>> 8) & 0xff; buf[m + 3] = minimum & 0xff;
+    const v = Array.isArray(minimum) ? minimum[i - 1] : minimum;
+    buf[m] = (v >>> 24) & 0xff; buf[m + 1] = (v >>> 16) & 0xff;
+    buf[m + 2] = (v >>> 8) & 0xff; buf[m + 3] = v & 0xff;
   }
   return buf;
 }
@@ -52,12 +63,6 @@ describe("negative answers follow MIN_NEGATIVE_TTL", () => {
   let originalFetch = globalThis.fetch;
   afterEach(() => { globalThis.fetch = originalFetch; vi.restoreAllMocks(); });
 
-  const post = (body) => new Request("https://w.example.com/dns-query", {
-    method: "POST", headers: { "Content-Type": "application/dns-message" }, body,
-  });
-  const upstream = (reply) => vi.fn(async () => new Response(reply, {
-    headers: { "Content-Type": "application/dns-message" },
-  }));
   const send = async (query, env, cache) =>
     new Uint8Array(await (await dispatch(post(query), { cache, env: { UPSTREAM_SERVERS: ONE, ...env } })).response.arrayBuffer());
 
@@ -116,5 +121,48 @@ describe("negative answers follow MIN_NEGATIVE_TTL", () => {
     const signed = await send(buildDnsQueryWithDo("missing.example.com", 1, 0, true), {}, cache);
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     expect(authoritySoas(signed)[0].minimum).toBe(60);
+  });
+});
+
+describe("RFC 8484 S.5.1: max-age of a reply with no answers", () => {
+  let originalFetch = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = originalFetch; vi.restoreAllMocks(); });
+
+  const NO_FLOORS = { MIN_CACHE_TTL_FLOOR: "0", MIN_NEGATIVE_TTL: "0" };
+  const maxAge = async (request, env) =>
+    (await dispatch(request, { env: { UPSTREAM_SERVERS: ONE, ...env } })).response.headers.get("Cache-Control");
+
+  it.each([[3, "NXDOMAIN"], [0, "NODATA"]])("does not exceed MINIMUM for rcode %i (%s)", async (rcode) => {
+    globalThis.fetch = upstream(negative(rcode, 3600, 300));
+    expect(await maxAge(post(buildDnsQuery("missing.example.com", 1)), NO_FLOORS)).toBe("public, max-age=300");
+  });
+
+  it("uses the SOA TTL when it is below MINIMUM", async () => {
+    globalThis.fetch = upstream(negative(3, 120, 7200));
+    expect(await maxAge(post(buildDnsQuery("missing.example.com", 1)), NO_FLOORS)).toBe("public, max-age=120");
+  });
+
+  it("uses the lowest MINIMUM of several authority SOAs", async () => {
+    globalThis.fetch = upstream(negative(3, 3600, [900, 300], 2));
+    expect(await maxAge(post(buildDnsQuery("missing.example.com", 1)), NO_FLOORS)).toBe("public, max-age=300");
+  });
+
+  it("uses MINIMUM as raised by MIN_NEGATIVE_TTL for a client without DNSSEC", async () => {
+    globalThis.fetch = upstream(negative(3, 60, 60));
+    expect(await maxAge(post(buildDnsQuery("missing.example.com", 1)), {})).toBe("public, max-age=600");
+  });
+
+  it("uses the unchanged MINIMUM for a DNSSEC client", async () => {
+    // The SOA TTL is raised to 600 but MINIMUM stays 60, so max-age is 60.
+    globalThis.fetch = upstream(negative(3, 60, 60));
+    expect(await maxAge(post(buildDnsQueryWithDo("missing.example.com", 1, 0, true)), {})).toBe("public, max-age=60");
+  });
+
+  it("applies to JSON clients", async () => {
+    globalThis.fetch = upstream(negative(3, 3600, 300));
+    const get = new Request("https://w.example.com/dns-query?name=missing.example.com&type=A", {
+      headers: { Accept: "application/dns-json" },
+    });
+    expect(await maxAge(get, NO_FLOORS)).toBe("public, max-age=300");
   });
 });

@@ -8,7 +8,8 @@
 //   CLIENT_BLOCKED_CACHE_TTL_SECONDS blocked reply TTL
 //   WORKER_CACHE_TTL_SECONDS         edge lifetime floor
 //   WORKER_BLOCKED_CACHE_TTL_SECONDS edge lifetime of a block
-// Cache-Control max-age is the lowest answer or authority TTL the client got.
+// Cache-Control max-age is the lowest answer or authority TTL the client got;
+// for a reply with no answers, never above its SOA MINIMUM.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { INFLIGHT_REFRESH } from "../../src/handler.js";

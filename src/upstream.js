@@ -94,9 +94,7 @@ async function readCapped(resp, maxBytes) {
   return out;
 }
 
-export function buildUpstreamUrl(template, profileId) {
-  return template.replace("{PROFILE_ID}", profileId);
-}
+export { buildUpstreamUrl } from "./config.js";
 
 /**
  * Send a single DNS query to one upstream server and return a normalised result.
@@ -157,6 +155,9 @@ export async function queryUpstream(index, upstreamUrl, method, url, bodyBytes, 
     // forwarding the client's bytes unprocessed would leak exactly what the
     // privacy modes promise to remove.
     const outgoing = cfg ? processEdnsOutgoing(header, cfg, cookieBytes) : header;
+    // Redirects are not followed: a 307 or 308 keeps the method and body, so
+    // the query would go to the Location URL, which config.js never checked
+    // (RFC 8484 Section 5: https only). A 3xx fails this upstream below.
     let resp;
     if (method === "GET" && url.searchParams.has("dns")) {
       const target = new URL(upstreamUrl);
@@ -164,6 +165,7 @@ export async function queryUpstream(index, upstreamUrl, method, url, bodyBytes, 
       resp = await fetch(target.href, {
         method: "GET",
         headers: { Accept: "application/dns-message" },
+        redirect: "manual",
         signal: ac.signal,
       });
     } else {
@@ -171,6 +173,7 @@ export async function queryUpstream(index, upstreamUrl, method, url, bodyBytes, 
         method: "POST",
         headers: { Accept: "application/dns-message", "Content-Type": "application/dns-message" },
         body: outgoing,
+        redirect: "manual",
         signal: ac.signal,
       });
     }

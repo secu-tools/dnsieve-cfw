@@ -117,7 +117,7 @@ async function applyClientEdns(response, dnsId, clientQuery, nsidValue, clientWa
     if (policy) {
       const shaped = shapeTtlsWire(buf, policy);
       buf = shaped.buf;
-      maxAge = httpMaxAge(policy, shaped.minTtl, buf.length >= 4 ? buf[3] & 0x0f : -1);
+      maxAge = httpMaxAge(policy, shaped, buf.length >= 4 ? buf[3] & 0x0f : -1);
     }
     // RFC 7830 Section 3: a padded query gets a padded response; done last,
     // once nothing else changes the size.
@@ -134,7 +134,7 @@ async function applyClientEdns(response, dnsId, clientQuery, nsidValue, clientWa
     if (policy) {
       const shaped = shapeTtlsJson(json, policy);
       json = shaped.json;
-      maxAge = httpMaxAge(policy, shaped.minTtl, json && typeof json.Status === "number" ? json.Status : -1);
+      maxAge = httpMaxAge(policy, shaped, json && typeof json.Status === "number" ? json.Status : -1);
     }
     init.headers = clientHeaders(response.headers, maxAge, cfg.DEBUG);
     return new Response(JSON.stringify(json), init);
@@ -179,17 +179,24 @@ function clientTtlPolicy(headers, clientWantsDo, cfg) {
 }
 
 /**
- * HTTP Cache-Control max-age for a shaped answer: the lowest answer or
- * authority TTL the client was given, so an HTTP cache never keeps the reply
- * longer than the client's DNS cache would keep its records (RFC 8484 S.5.1).
+ * HTTP Cache-Control max-age for a shaped answer (RFC 8484 S.5.1): the lowest
+ * answer or authority TTL the client was given and, for a reply with no
+ * answers, at most the authority SOA's MINIMUM, so an HTTP cache never keeps
+ * the reply longer than the client's DNS cache would.
  * A reply with no such record (a blocked REFUSED, an empty NOERROR) falls back
  * to the blocked TTL or the record floor, never past the time the cached entry
  * has left. A non-blocked reply that is neither NOERROR nor NXDOMAIN gets null
  * (no-store).
+ *
+ * @param {object} policy - From clientTtlPolicy
+ * @param {{ minTtl: number|null, soaMinimum: number|null }} shaped - From shapeTtlsWire or shapeTtlsJson
+ * @param {number} rcode
+ * @returns {number|null}
  */
-function httpMaxAge(policy, minTtl, rcode) {
+function httpMaxAge(policy, shaped, rcode) {
   if (!policy.blocked && rcode !== 0 && rcode !== 3) return null;
-  if (minTtl !== null) return minTtl;
+  const { minTtl, soaMinimum } = shaped;
+  if (minTtl !== null) return soaMinimum === null ? minTtl : Math.min(minTtl, soaMinimum);
   const ttl = Math.max(0, Math.floor(policy.emptyTtl || 0));
   return policy.cap === null ? ttl : Math.min(ttl, policy.cap);
 }

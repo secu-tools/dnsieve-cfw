@@ -119,6 +119,40 @@ describe("getConfig - UPSTREAM_SERVERS parsing", () => {
     expect(cfg.CONFIG_ERRORS).toEqual([]);
   });
 
+  // RFC 8484 Section 5: DoH must use the https scheme. A plain http upstream
+  // would carry every query from Cloudflare to the resolver unencrypted.
+  it.each([
+    ["plain http", "http://dns.example.com/dns-query"],
+    ["plain http, upper case", "HTTP://dns.example.com/dns-query"],
+    ["another scheme", "ftp://dns.example.com/dns-query"],
+    ["no scheme", "dns.example.com/dns-query"],
+    ["no host", "https://"],
+    ["not a URL", "not a url"],
+  ])("rejects an upstream that is not an https URL: %s", (_, address) => {
+    for (const entry of [address, { address }]) {
+      const cfg = getConfig({ UPSTREAM_SERVERS: JSON.stringify([entry]) });
+      expect(cfg.CONFIG_ERRORS).toEqual([`upstream[0] ${address}: must be an https URL`]);
+      expect(cfg.UPSTREAM_SERVERS).toEqual([]);
+    }
+  });
+
+  it("names the upstream in the https error", () => {
+    const cfg = getConfig({ UPSTREAM_SERVERS: '["https://a.example/dns-query", "http://b.example/dns-query"]' });
+    expect(cfg.CONFIG_ERRORS).toEqual(["upstream[1] http://b.example/dns-query: must be an https URL"]);
+  });
+
+  it.each([
+    "HTTPS://dns.example.com/dns-query",
+    "https://dns.example.com:8443/dns-query",
+    "https://dns.nextdns.io/{PROFILE_ID}",
+    "https://{PROFILE_ID}.dns.example/dns-query",
+    "https://[2001:db8::1]/dns-query",
+  ])("accepts the https URL %s", (address) => {
+    const cfg = getConfig({ UPSTREAM_SERVERS: JSON.stringify([address]) });
+    expect(cfg.CONFIG_ERRORS).toEqual([]);
+    expect(cfg.UPSTREAM_SERVERS).toEqual([address]);
+  });
+
   it("accepts a binding that is already an array (a TOML array in [vars])", () => {
     const cfg = getConfig({ UPSTREAM_SERVERS: ["https://dns.example.com/dns-query"] });
     expect(cfg.UPSTREAM_SERVERS).toEqual(["https://dns.example.com/dns-query"]);

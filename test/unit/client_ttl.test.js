@@ -137,10 +137,10 @@ describe("shapeTtlsWire: fresh answers", () => {
 
   it("returns short, empty, null or truncated buffers unchanged", () => {
     const tiny = new Uint8Array(5);
-    expect(shapeTtlsWire(tiny, FRESH())).toEqual({ buf: tiny, minTtl: null });
-    expect(shapeTtlsWire(null, FRESH())).toEqual({ buf: null, minTtl: null });
+    expect(shapeTtlsWire(tiny, FRESH())).toEqual({ buf: tiny, minTtl: null, soaMinimum: null });
+    expect(shapeTtlsWire(null, FRESH())).toEqual({ buf: null, minTtl: null, soaMinimum: null });
     const cut = buildDnsResponse("a.example.com", "1.2.3.4", 5).subarray(0, 40);
-    expect(shapeTtlsWire(cut, FRESH())).toEqual({ buf: cut, minTtl: null });
+    expect(shapeTtlsWire(cut, FRESH())).toEqual({ buf: cut, minTtl: null, soaMinimum: null });
   });
 
   it("reports null as the lowest TTL of a message with no records", () => {
@@ -230,6 +230,39 @@ describe("shapeTtlsWire: negative answers (RFC 2308)", () => {
   });
 });
 
+describe("shapeTtlsWire: SOA MINIMUM of a reply with no answers (RFC 8484 S.5.1)", () => {
+  it.each([[3, "NXDOMAIN"], [0, "NODATA"]])("reports MINIMUM for rcode %i (%s)", (rcode) => {
+    const { minTtl, soaMinimum } = shapeTtlsWire(negative(rcode, 3600, 300), FRESH({ floor: 0, negMin: 0 }));
+    expect(minTtl).toBe(3600);
+    expect(soaMinimum).toBe(300);
+  });
+
+  it("reports MINIMUM as raised for a client without DNSSEC", () => {
+    expect(shapeTtlsWire(negative(3, 60, 60), FRESH()).soaMinimum).toBe(600);
+  });
+
+  it("reports the unchanged MINIMUM for a DNSSEC client", () => {
+    const { minTtl, soaMinimum } = shapeTtlsWire(negative(3, 60, 60), FRESH({ negMinimum: false }));
+    expect(minTtl).toBe(600);
+    expect(soaMinimum).toBe(60);
+  });
+
+  it("is null when the answer section has records", () => {
+    expect(shapeTtlsWire(answerWithSoa(30, 60, 60), FRESH()).soaMinimum).toBe(null);
+  });
+
+  it("is null for an SOA in the answer section", () => {
+    const input = negative(0, 60, 60);
+    input[7] = 1; input[9] = 0;
+    expect(shapeTtlsWire(input, FRESH()).soaMinimum).toBe(null);
+  });
+
+  it("is null for a reply without an SOA or one it cannot parse", () => {
+    expect(shapeTtlsWire(buildDnsResponse("a.example.com", "1.2.3.4", 60), FRESH()).soaMinimum).toBe(null);
+    expect(shapeTtlsWire(negative(3, 60, 60).subarray(0, 40), FRESH()).soaMinimum).toBe(null);
+  });
+});
+
 describe("shapeTtlsWire: blocked replies", () => {
   const BLOCKED = (cap = null) => ({ cap, floor: 0, negMin: 0, negMinimum: false });
 
@@ -293,6 +326,32 @@ describe("shapeTtlsJson", () => {
     expect(minTtl).toBe(5);
   });
 
+  it("reports MINIMUM when there is no Answer section (RFC 8484 S.5.1)", () => {
+    const neg = json();
+    delete neg.Answer;
+    neg.Authority[0].TTL = 3600;
+    neg.Authority[0].data = "ns.example.com. host.example.com. 1 7200 900 1209600 300";
+    const { minTtl, soaMinimum } = shapeTtlsJson(neg, FRESH({ floor: 0, negMin: 0 }));
+    expect(minTtl).toBe(3600);
+    expect(soaMinimum).toBe(300);
+    expect(shapeTtlsJson({ ...neg, Answer: [] }, FRESH({ floor: 0, negMin: 0 })).soaMinimum).toBe(300);
+  });
+
+  it("reports MINIMUM as the client sees it", () => {
+    const neg = json();
+    delete neg.Answer;
+    expect(shapeTtlsJson(neg, FRESH()).soaMinimum).toBe(600);
+    expect(shapeTtlsJson(neg, FRESH({ negMinimum: false })).soaMinimum).toBe(60);
+  });
+
+  it("reports no MINIMUM next to answers or for SOA data it cannot read", () => {
+    expect(shapeTtlsJson(json(), FRESH()).soaMinimum).toBe(null);
+    const odd = json();
+    delete odd.Answer;
+    odd.Authority[0].data = "garbled";
+    expect(shapeTtlsJson(odd, FRESH()).soaMinimum).toBe(null);
+  });
+
   it("leaves an SOA data string it cannot read as it was", () => {
     const odd = json();
     odd.Authority[0].data = "garbled";
@@ -311,8 +370,8 @@ describe("shapeTtlsJson", () => {
     const { json: out, minTtl } = shapeTtlsJson(sparse, FRESH());
     expect(out.Answer).toEqual(sparse.Answer);
     expect(minTtl).toBe(null);
-    expect(shapeTtlsJson(null, FRESH())).toEqual({ json: null, minTtl: null });
-    expect(shapeTtlsJson(undefined, FRESH())).toEqual({ json: undefined, minTtl: null });
+    expect(shapeTtlsJson(null, FRESH())).toEqual({ json: null, minTtl: null, soaMinimum: null });
+    expect(shapeTtlsJson(undefined, FRESH())).toEqual({ json: undefined, minTtl: null, soaMinimum: null });
   });
 });
 
