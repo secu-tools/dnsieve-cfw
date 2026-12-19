@@ -1,8 +1,6 @@
-# SPDX-License-Identifier: MIT
 # Copyright (c) 2020-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
-#
+# SPDX-License-Identifier: MIT
 name: CI
-run-name: ${{ github.workflow }} - ${{ github.event.head_commit.message }}
 
 # Deployment is handled by Cloudflare Builds (native git integration).
 # Configure in the Cloudflare dashboard: Worker > Settings > Builds.
@@ -12,9 +10,10 @@ run-name: ${{ github.workflow }} - ${{ github.event.head_commit.message }}
 
 on:
   push:
-    branches: ["main", "dev"]
+    branches: [main, master, dev]
   pull_request:
-    branches: ["main"]
+    branches: [main, master, dev]
+  workflow_dispatch:
 
 # The job only reads the repository; deny the token every other scope.
 permissions:
@@ -25,10 +24,10 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
           cache: "npm"
