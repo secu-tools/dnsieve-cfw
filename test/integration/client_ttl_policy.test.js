@@ -178,14 +178,28 @@ describe("cache hits", () => {
     expect(records(await body(response))[0].ttl).toBe(600);
   });
 
-  it("serves 1, not 0, from an expiring entry with no floor", async () => {
+  it("serves 1 from an entry in its last second, with no floor", async () => {
     globalThis.fetch = wireUpstream(buildDnsResponse("short.example.com", "1.2.3.4", 1800));
     const cache = makeFakeCache();
     const env = { UPSTREAM_SERVERS: ONE, MIN_CACHE_TTL_FLOOR: "0" };
     await dispatch(post("short.example.com"), { cache, env });
-    await ageEntry(cache, 5000);
+    await ageEntry(cache, 1799);
     const { response } = await dispatch(post("short.example.com"), { cache, env });
     expect(records(await body(response))[0].ttl).toBe(1);
+  });
+
+  // The edge cache can hand out an entry a moment past its max-age (it counts
+  // its own clock); the worker then asks the upstreams again rather than
+  // serve it as fresh.
+  it("does not serve an entry past its worker TTL as fresh", async () => {
+    globalThis.fetch = wireUpstream(buildDnsResponse("short.example.com", "1.2.3.4", 1800));
+    const cache = makeFakeCache();
+    const env = { UPSTREAM_SERVERS: ONE, MIN_CACHE_TTL_FLOOR: "0", SERVE_STALE: "false" };
+    await dispatch(post("short.example.com"), { cache, env });
+    await ageEntry(cache, 5000);
+    const { response } = await dispatch(post("short.example.com"), { cache, env });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(records(await body(response))[0].ttl).toBe(1800);
   });
 });
 

@@ -89,28 +89,33 @@ describe("blocked responses do not disclose the upstream URL path", () => {
   // An upstream template such as https://dns.nextdns.io/{PROFILE_ID} carries
   // the operator's profile id in its path. That id is effectively a bearer
   // secret, and the RFC 8914 EDE extra-text field goes to every client that
-  // trips a block.
-  it("names the upstream by host only", async () => {
+  // trips a block. As in dnsieve, {source} is the upstream's name, else its
+  // address: naming the upstream keeps the id out, and EDE is off by default.
+  async function blockedText(env) {
     const { buildDnsQueryWithDo, buildDnsResponse } = await import("../../src/dns.js");
     globalThis.fetch = vi.fn(async () => new Response(
       buildDnsResponse("ads.example.com", "0.0.0.0", 60),
       { headers: { "Content-Type": "application/dns-message" } }));
-
     const { response } = await dispatch(new Request("https://w.example.com/dns-query", {
       method: "POST",
       headers: { "Content-Type": "application/dns-message" },
       body: buildDnsQueryWithDo("ads.example.com", 1, 0, false), // EDNS client: EDE needs an OPT
-    }), {
-      cache: makeFakeCache(),
-      env: {
-        UPSTREAM_SERVERS: JSON.stringify(["https://dns.nextdns.io/{PROFILE_ID}"]),
-        GENERAL_PROFILE_ID: "a1b2c3",
-        BLOCKING_MODE: "null",
-      },
-    });
+    }), { cache: makeFakeCache(), env: { GENERAL_PROFILE_ID: "a1b2c3", BLOCKING_MODE: "null", ...env } });
+    return new TextDecoder().decode(new Uint8Array(await response.arrayBuffer()));
+  }
 
-    const text = new TextDecoder().decode(new Uint8Array(await response.arrayBuffer()));
-    expect(text).toContain("dns.nextdns.io");
+  it("sends no EDE text, so no address, by default", async () => {
+    const text = await blockedText({ UPSTREAM_SERVERS: JSON.stringify(["https://dns.nextdns.io/{PROFILE_ID}"]) });
+    expect(text).not.toContain("a1b2c3");
+    expect(text).not.toContain("nextdns");
+  });
+
+  it("names a named upstream by its name only", async () => {
+    const text = await blockedText({
+      UPSTREAM_SERVERS: JSON.stringify([{ name: "NextDNS", address: "https://dns.nextdns.io/{PROFILE_ID}" }]),
+      BLOCKING_EDE_CODE: "15",
+    });
+    expect(text).toContain("Blocked (NextDNS)");
     expect(text).not.toContain("a1b2c3");
   });
 });

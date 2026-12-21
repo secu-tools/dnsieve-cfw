@@ -15,20 +15,36 @@ compatibility_flags = ["nodejs_compat"]
 # strings; arrays use JSON encoding. See README.md for the full reference.
 [vars]
 GENERAL_PROFILE_ID               = "000000"
-MIN_WAIT_MS                      = "200"
-UPSTREAM_TIMEOUT_MS              = "1500"
+UPSTREAM_TIMEOUT_MS              = "2000"
 MIN_CACHE_TTL_FLOOR              = "600"
 MIN_NEGATIVE_TTL                 = "600"
 WORKER_CACHE_TTL_SECONDS         = "1800"
 WORKER_BLOCKED_CACHE_TTL_SECONDS = "86400"
 CLIENT_BLOCKED_CACHE_TTL_SECONDS = "86400"
+# Upstreams, all asked in parallel; a block from any one wins. Unset or blank
+# uses the same list built into src/config.js. The default is DoH only: from
+# a Worker each DoT query opens a new TCP and TLS connection, and a Worker
+# cannot reach Cloudflare's own IP ranges over TCP at all (see README,
+# Upstream servers). An upstream may also be a group of one provider's
+# servers ("doh" URL or "dot" host:port), picked by its strategy: "fastest",
+# "adaptive", "failover", "round_robin" or "random". To add Quad9's DoT
+# server, replace the Quad9 entry with:
+#  {"name": "Quad9", "strategy": "fastest",
+#   "block_signals": ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"],
+#   "servers": [
+#     {"address": "https://dns.quad9.net/dns-query", "protocol": "doh"},
+#     {"address": "dns.quad9.net:853", "protocol": "dot"}
+#   ]},
 UPSTREAM_SERVERS                 = '''[
-  {"address": "https://dns.quad9.net/dns-query",
+  {"name": "Quad9",
+   "address": "https://dns.quad9.net/dns-query",
    "block_signals": ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]},
-  {"address": "https://security.cloudflare-dns.com/dns-query",
+  {"name": "Cloudflare Security",
+   "address": "https://security.cloudflare-dns.com/dns-query",
    "block_signals": ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]}
 ]'''
 MAX_DNS_MESSAGE_SIZE             = "65535"
+SCRUB_RESPONSES                  = "true"    # remove records that do not belong to the question
 DEBUG                            = "false"
 
 # ---------------------------------------------------------------------------
@@ -46,12 +62,35 @@ PRIVACY_UPSTREAM_PADDING         = "true"    # "true" or "false"
 # Blocking - how the proxy responds to blocked domains
 # ---------------------------------------------------------------------------
 BLOCKING_MODE                    = "null"    # "null", "nxdomain", "nodata", or "refused"
+BLOCKING_IPV4                    = "0.0.0.0" # null mode's A answer
+BLOCKING_IPV6                    = "::"      # null mode's AAAA answer
+BLOCKING_EDE_CODE                = "0"       # 0 (none), 15 (Blocked), 16 (Censored) or 17 (Filtered)
+BLOCKING_EDE_TEXT                = "Blocked ({source})"  # {source} = the upstream's name
+BLOCK_ALL_TYPES                  = "true"    # an A, AAAA or HTTPS block blocks every type of the name
+
+# ---------------------------------------------------------------------------
+# Locally answered queries
+# ---------------------------------------------------------------------------
+LOCAL_ZONES_ENABLED              = "true"    # answer special-use names (RFC 6761 etc.) locally
+LOCAL_ZONES_EXCLUDE              = "[]"      # JSON array of zones to forward instead, e.g. ["home.arpa"]
+ANY_QUERIES                      = "minimal" # "minimal", "minimal_udp" (same as forward over DoH) or "forward"
+ANY_TTL                          = "3600"    # TTL of the minimal ANY answer (RFC 8482)
 
 # ---------------------------------------------------------------------------
 # Cache renewal - stale-while-revalidate background refresh triggers when
 # less than this percentage of the worker-side TTL remains.
 # ---------------------------------------------------------------------------
 CACHE_RENEW_PERCENT              = "10"     # 0 = off
+
+# ---------------------------------------------------------------------------
+# Serve-stale (RFC 8767) - an expired answer is kept STALE_MAX_AGE seconds
+# and served only when the upstreams fail or are slow.
+# ---------------------------------------------------------------------------
+SERVE_STALE                      = "true"
+STALE_MAX_AGE                    = "86400"  # 1 to 604800 seconds
+STALE_TTL                        = "30"     # TTL of every stale record, 1 to 3600
+STALE_RECHECK                    = "30"     # seconds before a failed lookup is retried, 1 to 300
+STALE_CLIENT_TIMEOUT_MS          = "1800"   # serve stale after this long; 0 = only on failure
 
 # Keep Workers Logs disabled so Cloudflare does not persist request logs
 # in the dashboard (see the Privacy section of README.md).

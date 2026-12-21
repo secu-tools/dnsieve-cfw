@@ -295,7 +295,7 @@ describe("getConfig UPSTREAM_SERVERS: values that are not a JSON array are confi
   const isRejected = (value) => {
     expect(() => getConfig({ UPSTREAM_SERVERS: value })).not.toThrow();
     const cfg = getConfig({ UPSTREAM_SERVERS: value });
-    expect(cfg.UPSTREAM_SERVERS).toEqual([]);
+    expect(cfg.UPSTREAMS).toEqual([]);
     expect(cfg.UPSTREAM_COUNT).toBe(0);
     expect(cfg.CONFIG_ERRORS.length).toBeGreaterThan(0);
   };
@@ -310,7 +310,7 @@ describe("getConfig UPSTREAM_SERVERS: values that are not a JSON array are confi
   it("valid JSON array is accepted", () => {
     const urls = ["https://dns.example.com/dns-query"];
     const cfg = getConfig({ UPSTREAM_SERVERS: JSON.stringify(urls) });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(urls);
+    expect(cfg.UPSTREAMS.map(u => u.servers[0].address)).toEqual(urls);
     expect(cfg.UPSTREAM_COUNT).toBe(1);
     expect(cfg.CONFIG_ERRORS).toEqual([]);
   });

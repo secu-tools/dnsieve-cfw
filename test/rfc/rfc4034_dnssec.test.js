@@ -751,21 +751,25 @@ describe("RFC 3225 S3 - Additional section DNSSEC records (end to end)", () => {
     method: "POST", headers: { "Content-Type": "application/dns-message" }, body,
   });
 
+  // The fixture's RRSIGs have no RDATA, so they cover no type and scrubbing
+  // would remove them; these tests are about the DNSSEC strip alone.
+  const env = { SCRUB_RESPONSES: "false" };
+
   it("a non-DO client gets no DNSSEC records in any section; a DO client gets them all", async () => {
     globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(signedEverywhere(15), sentQuery(u, i)));
     const cache = makeFakeCache();
 
-    const plain = await dispatch(post(buildDnsQuery("example.com", 15)), { cache });
+    const plain = await dispatch(post(buildDnsQuery("example.com", 15)), { cache, env });
     expect(sectionTypes(new Uint8Array(await plain.response.arrayBuffer()))).toEqual([[15], [], [1]]);
 
-    const signed = await dispatch(post(buildDnsQueryWithDo("example.com", 15, 0, true)), { cache });
+    const signed = await dispatch(post(buildDnsQueryWithDo("example.com", 15, 0, true)), { cache, env });
     expect(sectionTypes(new Uint8Array(await signed.response.arrayBuffer())))
       .toEqual([[15, 46], [47, 46], [1, 46, 48, 50, 41]]);
   });
 
   it("a non-DO type=RRSIG query keeps the RRSIG answer and loses the rest", async () => {
     globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse(signedEverywhere(46), sentQuery(u, i)));
-    const { response } = await dispatch(post(buildDnsQuery("example.com", 46)));
+    const { response } = await dispatch(post(buildDnsQuery("example.com", 46)), { env });
     expect(sectionTypes(new Uint8Array(await response.arrayBuffer()))).toEqual([[46, 46], [], [1]]);
   });
 });

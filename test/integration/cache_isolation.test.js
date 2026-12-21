@@ -39,9 +39,8 @@ afterEach(() => { vi.restoreAllMocks(); });
 // ---------------------------------------------------------------------------
 
 describe("Wire GET - DNS transaction ID is zeroed in cached responses", () => {
-  // A delayed blocked upstream response forces the phase-2 path (past the
-  // MIN_WAIT_MS race), which is the path that writes blocked responses to the
-  // edge cache.
+  // A delayed blocked upstream response: a block is cached once every
+  // upstream has answered.
   function makeDelayedBlockedFetch(delayMs) {
     const body = buildDnsResponse("blocked.example.com.", "0.0.0.0", 0);
     return vi.fn(
@@ -65,7 +64,7 @@ describe("Wire GET - DNS transaction ID is zeroed in cached responses", () => {
 
     const query = buildDnsQuery("blocked.example.com", 1, 0x1234);
     const req = new Request(`https://w.example.com/dns-query?dns=${toBase64url(query)}`);
-    const { response, cache } = await dispatch(req, { env: { MIN_WAIT_MS: "10" } });
+    const { response, cache } = await dispatch(req, { env: {} });
 
     // Direct reply carries the client's original transaction ID
     const replyBuf = new Uint8Array(await response.arrayBuffer());
@@ -73,8 +72,8 @@ describe("Wire GET - DNS transaction ID is zeroed in cached responses", () => {
     expect(response.headers.get("x-blocked")).toBe("true");
 
     // The cached copy must have ID=0 (RFC 8484 SS.4.1)
-    expect(cache.store.size).toBe(1);
-    const cachedResp = [...cache.store.values()][0];
+    expect(cache.answerKeys()).toHaveLength(1);
+    const cachedResp = cache.store.get(cache.answerKeys()[0]);
     const cachedBuf = new Uint8Array(await cachedResp.clone().arrayBuffer());
     expect(cachedBuf[0]).toBe(0);
     expect(cachedBuf[1]).toBe(0);
@@ -87,14 +86,14 @@ describe("Wire GET - DNS transaction ID is zeroed in cached responses", () => {
     // Client 1: non-zero transaction ID, populates the cache
     const q1 = buildDnsQuery("blocked.example.com", 1, 0x1234);
     const req1 = new Request(`https://w.example.com/dns-query?dns=${toBase64url(q1)}`);
-    await dispatch(req1, { env: { MIN_WAIT_MS: "10" }, cache: cache });
-    expect(cache.store.size).toBe(1);
+    await dispatch(req1, { env: {}, cache: cache });
+    expect(cache.answerKeys()).toHaveLength(1);
 
     // Client 2: ID=0 with DO=1 - the cache hit fast path returns the cached
     // bytes unmodified, so any leaked ID would surface here.
     const q2 = buildDnsQueryWithDo("blocked.example.com", 1, 0, true);
     const req2 = new Request(`https://w.example.com/dns-query?dns=${toBase64url(q2)}`);
-    const { response } = await dispatch(req2, { env: { MIN_WAIT_MS: "10" }, cache: cache });
+    const { response } = await dispatch(req2, { env: {}, cache: cache });
 
     const buf = new Uint8Array(await response.arrayBuffer());
     expect(buf[0]).toBe(0);
@@ -107,7 +106,7 @@ describe("Wire GET - DNS transaction ID is zeroed in cached responses", () => {
 
     const query = buildDnsQuery("blocked.example.com", 1, 0xbeef);
     const req = new Request(`https://w.example.com/dns-query?dns=${toBase64url(query)}`);
-    await dispatch(req, { env: { MIN_WAIT_MS: "10" } });
+    await dispatch(req, { env: {} });
 
     expect(fetchMock).toHaveBeenCalled();
     for (const call of fetchMock.mock.calls) {
@@ -146,13 +145,13 @@ describe("JSON GET - ?cd=1 responses are cached separately from cd=0", () => {
     await dispatch(req1, { env: {}, cache: cache });
     const callsAfterFirst = fetchMock.mock.calls.length;
     expect(callsAfterFirst).toBeGreaterThan(0);
-    expect(cache.store.size).toBe(1);
+    expect(cache.answerKeys()).toHaveLength(1);
 
     // Request 2: same name/type without cd - must MISS and query upstream again
     const req2 = new Request("https://w.example.com/dns-query?name=example.com&type=A");
     await dispatch(req2, { env: {}, cache: cache });
     expect(fetchMock.mock.calls.length).toBeGreaterThan(callsAfterFirst);
-    expect(cache.store.size).toBe(2);
+    expect(cache.answerKeys()).toHaveLength(2);
   });
 
   it("repeat cd=0 queries still share a single cache entry", async () => {
@@ -168,7 +167,7 @@ describe("JSON GET - ?cd=1 responses are cached separately from cd=0", () => {
     const { response } = await dispatch(req2, { env: {}, cache: cache });
 
     expect(fetchMock.mock.calls.length).toBe(callsAfterFirst); // served from cache
-    expect(cache.store.size).toBe(1);
+    expect(cache.answerKeys()).toHaveLength(1);
     expect(response.status).toBe(200);
   });
 });

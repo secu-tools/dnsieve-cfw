@@ -9,6 +9,7 @@ import {
   buildBlockedResponse,
   buildEdeOption,
   injectEdeToResponse,
+  parseOpt,
   buildDnsQuery,
   buildDnsResponse,
   wireToJson,
@@ -65,12 +66,13 @@ describe("injectEdeToResponse", () => {
     expect(injectEdeToResponse(new Uint8Array(4), 15).length).toBe(4);
   });
 
-  it("does not duplicate EDE if already present", () => {
+  it("adds a further EDE to the same OPT record (RFC 8914 Section 3)", () => {
     const resp = buildDnsResponse("example.com", "1.2.3.4", 300);
     const first = injectEdeToResponse(resp, 15, "Blocked");
-    const second = injectEdeToResponse(first, 15, "Other text");
-    // ARCOUNT should still be 1, not 2
+    const second = injectEdeToResponse(first, 3);
+    // One OPT record, holding both options.
     expect((second[10] << 8) | second[11]).toBe(1);
+    expect(parseOpt(second).options.filter(o => o.code === 15).length).toBe(2);
   });
 });
 

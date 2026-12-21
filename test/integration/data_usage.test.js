@@ -264,11 +264,10 @@ describe("background refresh is deduplicated", () => {
 });
 
 describe("early-block verdicts get the full blocked TTL", () => {
-  // The early-block path returns as soon as one upstream reports a block. That
-  // verdict is not tentative -- Phase 2 applies the identical rule -- and the
-  // entry is left uncached only because the worker requires all upstreams to
-  // have responded. Any upstream answering inside MIN_WAIT_MS takes this path,
-  // so downgrading the TTL here would gut the fix.
+  // The early-block path returns as soon as one upstream reports a block,
+  // whenever it arrives. That verdict is not tentative -- the settled path
+  // applies the identical rule -- so downgrading the TTL here would gut the
+  // fix.
   it("serves the configured blocked TTL when one upstream blocks first", async () => {
     let call = 0;
     globalThis.fetch = vi.fn(async () => {
@@ -351,7 +350,8 @@ describe("blocked verdicts reach the edge cache", () => {
 
     const { response } = await dispatch(wirePost("ads.example.com"), { cache, env });
     expect(response.headers.get("X-Blocked")).toBe("true");
-    expect(cache.store.size).toBe(1);
+    expect(cache.answerKeys()).toHaveLength(1);
+    expect(cache.nameKeys()).toHaveLength(1);
 
     // The second request must be served from cache without any fan-out.
     const before = globalThis.fetch.mock.calls.length;

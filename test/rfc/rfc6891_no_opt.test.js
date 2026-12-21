@@ -85,7 +85,7 @@ describe("RFC 6891 Section 7: no OPT record for a client that sent none", () => 
 
   it("keeps the OPT and EDE for a client that sent an OPT", async () => {
     globalThis.fetch = upstream("0.0.0.0");
-    const buf = await body((await dispatch(post(ednsQuery()), { env: { UPSTREAM_SERVERS: ONE } })).response);
+    const buf = await body((await dispatch(post(ednsQuery()), { env: { UPSTREAM_SERVERS: ONE, BLOCKING_EDE_CODE: "15" } })).response);
     expect(arcount(buf)).toBe(1);
     expect(hasOptRecord(buf)).toBe(true);
     // The OPT carries EDE 15 (Blocked).
@@ -95,11 +95,11 @@ describe("RFC 6891 Section 7: no OPT record for a client that sent none", () => 
   it("strips at egress only: one cached entry serves both kinds of client", async () => {
     globalThis.fetch = upstream("0.0.0.0");
     const cache = makeFakeCache();
-    const env = { UPSTREAM_SERVERS: ONE };
+    const env = { UPSTREAM_SERVERS: ONE, BLOCKING_EDE_CODE: "15" };
 
     const first = await body((await dispatch(post(plainQuery()), { cache, env })).response);
     expect(arcount(first)).toBe(0);
-    expect(cache.store.size).toBe(1);
+    expect(cache.answerKeys()).toHaveLength(1);
 
     const hit = await body((await dispatch(post(ednsQuery()), { cache, env })).response);
     expect(globalThis.fetch).toHaveBeenCalledTimes(1); // served from cache

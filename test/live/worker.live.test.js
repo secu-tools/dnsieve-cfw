@@ -64,20 +64,21 @@ describe.skipIf(!BASE)(`worker at ${BASE || "(set LIVE_DOH_URL)"}`, () => {
   }
 
   for (const [upstream, name] of Object.entries(UPSTREAM_TEST_DOMAINS)) {
-    const host = new URL(upstream).host;
-    // The local workerd runtime sends HTTP/1.1, which Quad9 refuses, so a
-    // name only Quad9 blocks always gets through `wrangler dev`.
-    const skip = LOCAL && host === "dns.quad9.net";
+    // The local workerd runtime sends HTTP/1.1, which Quad9's DoH server
+    // refuses, so a name only Quad9 blocks may get through `wrangler dev`.
+    const skip = LOCAL && upstream === "Quad9";
     const title = skip
-      ? `${name} (blocked only by ${host}) -- skipped on wrangler dev, whose HTTP/1.1 fetch Quad9 refuses`
-      : `${name} (blocked only by ${host}) is blocked, fresh and from cache`;
+      ? `${name} (blocked only by ${upstream}) -- skipped on wrangler dev, whose HTTP/1.1 fetch Quad9 refuses`
+      : `${name} (blocked only by ${upstream}) is blocked, fresh and from cache`;
 
     it.skipIf(skip)(title, async () => {
       for (const pass of ["first", "repeat"]) {
         for (const mode of MODES) {
           const r = await ask(name, mode);
           expect(r.ips, `${pass} ${mode}: answer for ${name}`).toEqual(["0.0.0.0"]);
-          if (r.ede) expect(r.ede, `${pass} ${mode}: EDE Blocked`).toContain(15);
+          // No EDE with BLOCKING_EDE_CODE 0 (the default); otherwise the
+          // configured blocking code.
+          if (r.ede && r.ede.length) expect(r.ede.some((c) => [15, 16, 17].includes(c)), `${pass} ${mode}: EDE`).toBe(true);
         }
       }
     });

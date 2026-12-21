@@ -399,7 +399,7 @@ describe("an upstream error rcode does not beat another upstream's answer", () =
     globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({ Status: 4 }, sentQuery(u, i)));
     const { response } = await dispatch(
       new Request("https://w.example.com/dns-query?name=example.com&type=ANY"),
-      { env: { UPSTREAM_SERVERS: TWO_UPSTREAMS } });
+      { env: { UPSTREAM_SERVERS: TWO_UPSTREAMS, ANY_QUERIES: "forward" } });
     expect((await response.json()).Status).toBe(2);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
   });

@@ -16,6 +16,8 @@ export default defineConfig({
   test: {
     // All test files under test/
     include: ["test/**/*.test.js"],
+    // Stubs DoT sockets and resets per-instance upstream state (see the file).
+    setupFiles: ["test/helpers/setup.js"],
     // Live tests need the network and run in Node: npm run test:live
     // (vitest.live.config.js).
     exclude: [...configDefaults.exclude, "test/live/**"],

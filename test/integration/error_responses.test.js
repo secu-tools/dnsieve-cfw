@@ -131,7 +131,7 @@ describe("All upstreams failed - RFC 8484 s4.2.1 SERVFAIL response", () => {
       UPSTREAM_SERVERS: JSON.stringify(["https://localhost:1/dns-query"]),
       UPSTREAM_TIMEOUT_MS: "100",
     };
-    const query = buildDnsQuery("noexist.test", 1);
+    const query = buildDnsQuery("noexist.example.com", 1);
     const req = new Request("https://worker.example.com/dns-query", {
       method: "POST",
       headers: { "Content-Type": "application/dns-message" },
@@ -154,7 +154,7 @@ describe("All upstreams failed - RFC 8484 s4.2.1 SERVFAIL response", () => {
       UPSTREAM_SERVERS: JSON.stringify(["https://localhost:1/dns-query"]),
       UPSTREAM_TIMEOUT_MS: "100",
     };
-    const query = buildDnsQuery("noexist.test", 1);
+    const query = buildDnsQuery("noexist.example.com", 1);
     const req = new Request("https://worker.example.com/dns-query", {
       method: "POST",
       headers: { "Content-Type": "application/dns-message" },
@@ -170,7 +170,7 @@ describe("All upstreams failed - RFC 8484 s4.2.1 SERVFAIL response", () => {
       UPSTREAM_SERVERS: JSON.stringify(["https://localhost:1/dns-query"]),
       UPSTREAM_TIMEOUT_MS: "100",
     };
-    const req = new Request("https://worker.example.com/dns-query?name=noexist.test&type=A");
+    const req = new Request("https://worker.example.com/dns-query?name=noexist.example.com&type=A");
     const resp = await handleRequest(req, env, fakeCtx());
     expect(resp.status).toBe(200);
     expect(resp.headers.get("vary")).toBe("Accept");

@@ -182,3 +182,16 @@ export function describeQuery(query) {
   }
   return { name: q.name.replace(/\.$/, "") || ".", qtype: q.qtype, cd: !!(query[3] & 0x10), rd: !!(query[2] & 0x01), ecs };
 }
+
+// The Extended DNS Error options (RFC 8914) of a reply: code and text each.
+export function edeOptions(buf) {
+  return (parseOpt(buf)?.options || []).filter(o => o.code === 15).map(o => ({
+    code: (o.data[0] << 8) | o.data[1],
+    text: new TextDecoder().decode(o.data.subarray(2)),
+  }));
+}
+
+// ANCOUNT, NSCOUNT and ARCOUNT of a message.
+export function sectionCounts(b) {
+  return [(b[6] << 8) | b[7], (b[8] << 8) | b[9], (b[10] << 8) | b[11]];
+}

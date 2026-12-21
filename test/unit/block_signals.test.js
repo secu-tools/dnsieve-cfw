@@ -359,9 +359,9 @@ describe("UPSTREAM_SERVERS with block_signals", () => {
       { address: "https://c.example/dns-query" },
     ]) });
     expect(cfg.CONFIG_ERRORS).toEqual([]);
-    expect(cfg.UPSTREAM_SERVERS).toEqual(["https://a.example/dns-query", "https://b.example/dns-query", "https://c.example/dns-query"]);
+    expect(cfg.UPSTREAMS.map(u => u.servers[0].address)).toEqual(["https://a.example/dns-query", "https://b.example/dns-query", "https://c.example/dns-query"]);
     expect(cfg.UPSTREAM_COUNT).toBe(3);
-    expect(cfg.UPSTREAM_BLOCK_SIGNALS.map(signalNames)).toEqual([
+    expect(cfg.UPSTREAMS.map(u => signalNames(u.signals))).toEqual([
       [...DEFAULT_BLOCK_SIGNAL_NAMES], ["nxdomain_no_soa"], [...DEFAULT_BLOCK_SIGNAL_NAMES],
     ]);
   });
@@ -369,8 +369,8 @@ describe("UPSTREAM_SERVERS with block_signals", () => {
   it("gives every built-in upstream its own explicit signals", () => {
     const cfg = getConfig({});
     expect(cfg.CONFIG_ERRORS).toEqual([]);
-    expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS.map(u => u.address));
-    expect(cfg.UPSTREAM_BLOCK_SIGNALS.map(signalNames)).toEqual(UPSTREAM_SERVERS.map(u => u.block_signals));
+    expect(cfg.UPSTREAMS.map(u => u.name)).toEqual(UPSTREAM_SERVERS.map(u => u.name));
+    expect(cfg.UPSTREAMS.map(u => signalNames(u.signals))).toEqual(UPSTREAM_SERVERS.map(u => u.block_signals));
     for (const u of UPSTREAM_SERVERS) expect(u.block_signals).not.toContain("default");
   });
 
@@ -508,10 +508,10 @@ describe("handler: caching rules", () => {
     });
     const cache = makeFakeCache();
     const { response } = await dispatch(wirePost("ads.example"), {
-      cache, env: { UPSTREAM_SERVERS: JSON.stringify([U1, U2]), MIN_WAIT_MS: "1000" },
+      cache, env: { UPSTREAM_SERVERS: JSON.stringify([U1, U2]) },
     });
     expect(response.headers.get("X-Blocked")).toBe("true");
-    expect(cache.store.size).toBe(1);
+    expect(cache.answerKeys()).toHaveLength(1);
   });
 
   it("does not cache a block seen only after every upstream settled, if one failed", async () => {
@@ -521,7 +521,7 @@ describe("handler: caching rules", () => {
     });
     const cache = makeFakeCache();
     const { response } = await dispatch(wirePost("ads.example"), {
-      cache, env: { UPSTREAM_SERVERS: JSON.stringify([U1, U2]), MIN_WAIT_MS: "1000" },
+      cache, env: { UPSTREAM_SERVERS: JSON.stringify([U1, U2]) },
     });
     expect(response.headers.get("X-Blocked")).toBe("true");
     expect(cache.store.size).toBe(0);
@@ -552,7 +552,7 @@ describe("handler: caching rules", () => {
     const cache = makeFakeCache();
     const env = {
       UPSTREAM_SERVERS: JSON.stringify([U1, U2]),
-      WORKER_CACHE_TTL_SECONDS: "100", CACHE_RENEW_PERCENT: "90", MIN_CACHE_TTL_FLOOR: "60", MIN_WAIT_MS: "1000",
+      WORKER_CACHE_TTL_SECONDS: "100", CACHE_RENEW_PERCENT: "90", MIN_CACHE_TTL_FLOOR: "60",
     };
     globalThis.fetch = routeFetch({
       u1: () => wireResp(buildDnsResponse("new.example", "1.2.3.4", 300)),

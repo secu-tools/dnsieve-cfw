@@ -212,7 +212,7 @@ function foldAscii(b) {
 // as \DDD (RFC 4343 Section 2.1). Unlike the UTF-8 decoding readDnsName uses for
 // display, this is injective: two labels share a form only when a resolver
 // treats them as the same label.
-function keyLabel(bytes) {
+export function keyLabel(bytes) {
   let s = "";
   for (let i = 0; i < bytes.length; i++) {
     const b = bytes[i];
@@ -252,16 +252,10 @@ export function wireQueryKey(buf) {
   if ((buf[2] & 0x86) || (buf[3] & 0x4f)) return null;
   if (((buf[4] << 8) | buf[5]) !== 1 || buf[6] || buf[7] || buf[8] || buf[9]) return null;
 
-  let off = questionEnd(buf);
-  if (off < 0) return null;
-  const qtype = (buf[off - 4] << 8) | buf[off - 3];
-  if (((buf[off - 2] << 8) | buf[off - 1]) !== 1) return null; // QCLASS IN
+  const q = questionInfo(buf);
+  if (!q || q.qclass !== 1) return null; // QCLASS IN
 
-  const labels = [];
-  for (let p = 12; buf[p] !== 0; p += 1 + buf[p]) {
-    labels.push(keyLabel(buf.subarray(p + 1, p + 1 + buf[p])));
-  }
-
+  let off = q.end;
   const arcount = (buf[10] << 8) | buf[11];
   for (let i = 0; i < arcount; i++) {
     off = skipName(buf, off);
@@ -269,7 +263,32 @@ export function wireQueryKey(buf) {
     off += 10 + ((buf[off + 8] << 8) | buf[off + 9]);
     if (off > buf.length) return null;
   }
-  return { name: labels.length ? labels.join(".") : ".", qtype };
+  return { name: q.name, qtype: q.qtype };
+}
+
+/**
+ * The single question of a query: its name in cache-key form (see keyLabel;
+ * lower case, no trailing dot, "." for the root), QTYPE, QCLASS and the offset
+ * just past it. Null unless there is exactly one question and it is plain
+ * (questionEnd).
+ *
+ * @param {Uint8Array} buf
+ * @returns {{ name: string, qtype: number, qclass: number, end: number }|null}
+ */
+export function questionInfo(buf) {
+  if (!buf || buf.length < 12 || ((buf[4] << 8) | buf[5]) !== 1) return null;
+  const end = questionEnd(buf);
+  if (end < 0) return null;
+  const labels = [];
+  for (let p = 12; buf[p] !== 0; p += 1 + buf[p]) {
+    labels.push(keyLabel(buf.subarray(p + 1, p + 1 + buf[p])));
+  }
+  return {
+    name: labels.length ? labels.join(".") : ".",
+    qtype: (buf[end - 4] << 8) | buf[end - 3],
+    qclass: (buf[end - 2] << 8) | buf[end - 1],
+    end,
+  };
 }
 
 // End offset of the question at offset 12 when it lies wholly inside buf and
@@ -311,6 +330,26 @@ export function sameQuestion(query, resp) {
     if (foldAscii(query[i]) !== foldAscii(resp[i])) return false;
   }
   return true;
+}
+
+/** The most records a query may carry after its question (queryScreen). */
+export const MAX_QUERY_RECORDS = 8;
+
+/**
+ * The rcode to refuse a query with before anything else reads it, or null:
+ * one whose header claims more than MAX_QUERY_RECORDS records in the answer,
+ * authority and additional sections together. A real query carries at most
+ * an OPT record (and an UPDATE a few records); one claiming more only makes
+ * the worker read a long message. NOTIMP for an opcode other than QUERY
+ * (RFC 8906 Section 3.1.4), else FORMERR. The reply carries no OPT record.
+ *
+ * @param {Uint8Array} buf - Client query (at least a 12-byte header)
+ * @returns {number|null}
+ */
+export function queryScreen(buf) {
+  const count = ((buf[6] << 8) | buf[7]) + ((buf[8] << 8) | buf[9]) + ((buf[10] << 8) | buf[11]);
+  if (count <= MAX_QUERY_RECORDS) return null;
+  return extractHeaderFlags(buf).opcode !== 0 ? 4 : 1;
 }
 
 /**
@@ -1048,7 +1087,7 @@ export function synthesizeDname(buf) {
 
 // The labels of the (possibly compressed) name at off, as raw octets, and the
 // offset just past it. Throws on a pointer loop or a name running off the end.
-function nameLabels(buf, off) {
+export function nameLabels(buf, off) {
   const labels = [];
   let next = -1;
   for (let hops = 0; ; hops++) {
@@ -1625,7 +1664,7 @@ export function extractMinTtl(json) {
 
 // Coerce a TTL into the 0..2^31-1 range DNS allows (RFC 2181 Section 8).
 // Config values arrive as bare Number(env.X), so non-integers are possible.
-function clampTtl(ttl) {
+export function clampTtl(ttl) {
   return Math.max(0, Math.min(0x7fffffff, Math.floor(ttl)));
 }
 
@@ -2093,8 +2132,8 @@ export function injectEdeToResponse(buf, infoCode, extraText = "") {
   const edeOpt = buildEdeOption(infoCode, extraText);
   const opt = parseOpt(buf);
   if (opt) {
-    // Don't add a duplicate EDE
-    if (opt.options.some(o => o.code === 15)) return buf;
+    // Added alongside any EDE already there: RFC 8914 Section 3 allows
+    // several, and dnsieve appends too.
     const newOpts = [...opt.options, edeOpt];
     return replaceOpt(buf, opt, buildOptRecord(opt.doBit, newOpts, opt.extRcode));
   }
@@ -2126,7 +2165,8 @@ export function blockedSoaData(minimum) {
   return `${BLOCKED_SOA_MNAME} ${BLOCKED_SOA_RNAME} ${BLOCKED_SOA_TIMERS.join(" ")} ${clampTtl(minimum)}`;
 }
 
-function encodeName(name) {
+// Uncompressed wire form of a name given as dotted ASCII labels.
+export function encodeName(name) {
   const bytes = [];
   for (const label of name.split(".")) {
     if (!label) continue;
@@ -2158,15 +2198,20 @@ function blockedSoaRR(ttl, minimum = ttl) {
  * Build a DNS wire response for a blocked domain.
  *
  * Modes:
- *   "null"      - NOERROR with A=0.0.0.0 / AAAA=:: (Pi-hole NULL mode)
+ *   "null"      - NOERROR with A=ipv4 / AAAA=ipv6 (Pi-hole NULL mode); any
+ *                 other type gets NODATA with the synthesized SOA, which a
+ *                 negative answer needs to be cached (RFC 2308 Section 5)
  *   "nxdomain"  - NXDOMAIN (rcode=3), empty answer, synthesized SOA authority
  *   "nodata"    - NOERROR, empty answer, synthesized SOA authority
  *   "refused"   - REFUSED (rcode=5)
  *
  * @param {Uint8Array} queryBuf - Original DNS wire query (for ID and question copy)
  * @param {string} mode - Blocking mode
- * @param {object} [opts] - Optional: { edeText, ttl }. ttl is the TTL of the
- *   synthesized records and the SOA MINIMUM (default DEFAULT_BLOCKED_TTL).
+ * @param {object} [opts] - Optional: { ttl, ipv4, ipv6, edeCode, edeText }.
+ *   ttl is the TTL of the synthesized records and the SOA MINIMUM (default
+ *   DEFAULT_BLOCKED_TTL). ipv4 and ipv6 are null mode's answers (4 and 16
+ *   bytes; default 0.0.0.0 and ::). edeCode is the EDE info code to add (0 for
+ *   none); without it an edeText adds code 15 (Blocked).
  * @returns {Uint8Array}
  */
 export function buildBlockedResponse(queryBuf, mode, opts = {}) {
@@ -2209,37 +2254,29 @@ export function buildBlockedResponse(queryBuf, mode, opts = {}) {
       rcode = 5;
       break;
     case "null":
-    default:
+    default: {
       rcode = 0;
       // The synthesised answer names itself with a 0xc00c pointer to the
       // question, so without a question there is nothing valid to point at.
       if (qdcount === 0) break;
-      // Generate A=0.0.0.0 or AAAA=:: depending on query type
-      if (qtype === 28) {
-        // AAAA response: ::
-        answerSection = new Uint8Array(2 + 10 + 16);
-        let w = 0;
-        answerSection[w++] = 0xc0; answerSection[w++] = 0x0c; // pointer to question name
-        answerSection[w++] = 0x00; answerSection[w++] = 0x1c; // TYPE AAAA
-        answerSection[w++] = 0x00; answerSection[w++] = 0x01; // CLASS IN
-        writeU32(answerSection, w, ttl); w += 4; // TTL
-        answerSection[w++] = 0x00; answerSection[w++] = 0x10; // RDLENGTH=16
-        // 16 zero bytes for ::
+      // A=ipv4 or AAAA=ipv6 depending on query type
+      const addr = qtype === 28 ? (opts.ipv6 && opts.ipv6.length === 16 ? opts.ipv6 : new Uint8Array(16))
+        : qtype === 1 ? (opts.ipv4 && opts.ipv4.length === 4 ? opts.ipv4 : new Uint8Array(4))
+        : null;
+      if (addr) {
+        answerSection = new Uint8Array(2 + 10 + addr.length);
+        answerSection.set([0xc0, 0x0c, 0x00, qtype, 0x00, 0x01]); // pointer to the question; TYPE; CLASS IN
+        writeU32(answerSection, 6, ttl);
+        answerSection[11] = addr.length; // RDLENGTH
+        answerSection.set(addr, 12);
         ancount = 1;
-      } else if (qtype === 1) {
-        // A response: 0.0.0.0
-        answerSection = new Uint8Array(2 + 10 + 4);
-        let w = 0;
-        answerSection[w++] = 0xc0; answerSection[w++] = 0x0c; // pointer to question name
-        answerSection[w++] = 0x00; answerSection[w++] = 0x01; // TYPE A
-        answerSection[w++] = 0x00; answerSection[w++] = 0x01; // CLASS IN
-        writeU32(answerSection, w, ttl); w += 4; // TTL
-        answerSection[w++] = 0x00; answerSection[w++] = 0x04; // RDLENGTH=4
-        // 4 zero bytes for 0.0.0.0
-        ancount = 1;
+      } else {
+        // NODATA for every other type, with the SOA nodata mode sends.
+        authoritySection = blockedSoaRR(ttl);
+        nscount = 1;
       }
-      // For other query types in null mode, return empty answer (NODATA-like)
       break;
+    }
   }
 
   // Build the response
@@ -2261,8 +2298,7 @@ export function buildBlockedResponse(queryBuf, mode, opts = {}) {
   buf.set(authoritySection, headerSize + questionSection.length + answerSection.length);
 
   // Inject EDE if requested
-  if (opts.edeText) {
-    return injectEdeToResponse(buf, 15, opts.edeText); // 15 = Blocked
-  }
+  const edeCode = opts.edeCode ?? (opts.edeText ? 15 : 0); // 15 = Blocked
+  if (edeCode) return injectEdeToResponse(buf, edeCode, opts.edeText || "");
   return buf;
 }

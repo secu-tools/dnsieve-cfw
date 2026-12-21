@@ -1148,6 +1148,7 @@ describe("Blocking mode - EDE in wire POST (always auto-derived)", () => {
     });
     const { response } = await dispatch(req, { cache: null, env: {
       BLOCKING_MODE: "nxdomain",
+      BLOCKING_EDE_CODE: "15",
       UPSTREAM_SERVERS: '["https://dns.quad9.net/dns-query"]',
     } });
     const buf = new Uint8Array(await response.arrayBuffer());
@@ -1169,17 +1170,16 @@ describe("Blocking mode - EDE in wire POST (always auto-derived)", () => {
     });
     const { response } = await dispatch(req, { cache: null, env: {
       BLOCKING_MODE: "nxdomain",
+      BLOCKING_EDE_CODE: "15",
       UPSTREAM_SERVERS: '["https://dns.quad9.net/dns-query"]',
     } });
     const buf = new Uint8Array(await response.arrayBuffer());
     const bufStr = String.fromCharCode(...buf);
     // "Blocked (" prefix and closing ")" must both appear
     expect(bufStr).toContain("Blocked (");
-    // Host only: the path is withheld so an upstream template such as
-    // https://dns.nextdns.io/{PROFILE_ID} cannot disclose the operator's
-    // profile id to every client that trips a block.
-    expect(bufStr).toContain("dns.quad9.net)");
-    expect(bufStr).not.toContain("dns-query");
+    // An unnamed upstream is named by its address, as in dnsieve; giving it a
+    // name keeps a profile ID in the address from being shown.
+    expect(bufStr).toContain("Blocked (https://dns.quad9.net/dns-query)");
   });
 
   it("EDE is present with all four blocking modes", async () => {

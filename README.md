@@ -19,7 +19,7 @@ callbacks, no surprises. Feel free to read through the code to verify.
 ## What it does
 
 dnsieve-cfw receives DoH queries from DNS clients (browsers, dnscrypt-proxy, system resolvers)
-and fans them out concurrently to multiple upstream DoH servers. It:
+and fans them out concurrently to multiple upstream DNS providers (DoH or DoT). It:
 
 - Accepts queries in wire format (RFC 8484) and JSON format
 - Checks each upstream response against that upstream's block signals
@@ -35,10 +35,17 @@ and fans them out concurrently to multiple upstream DoH servers. It:
 | JSON DoH | `?name=example.com&type=A` (Google/Cloudflare convention); works with any upstream |
 | IDN / Unicode domains | JSON `?name=` normalised to Punycode |
 | Multi-upstream fan-out | All upstreams queried concurrently; best result selected by priority |
+| Upstream groups | Several DoH and DoT servers per upstream, picked by strategy: `fastest`, `adaptive`, `failover`, `round_robin`, `random` |
+| Server health | Failing servers skipped for a while; a slow server gets a second one asked alongside it |
 | Block detection | Per-upstream [block signals](#block-signals) |
 | Configurable blocking mode | Local block responses in `null`, `nxdomain`, `nodata`, or `refused` mode |
 | Early block return | Replies as soon as one upstream confirms a block |
-| EDE for blocked domains | Extended DNS Error 15 (Blocked) naming the blocking upstream |
+| Whole-name blocks | A blocked A, AAAA or HTTPS lookup blocks every record type of the name |
+| EDE for blocked domains | Optional Extended DNS Error (15, 16 or 17) naming the blocking upstream |
+| Local zones | Special-use names (`localhost`, `invalid`, `home.arpa`, reverse private ranges, ...) answered locally |
+| Minimal ANY | ANY queries answered with one HINFO record (RFC 8482) |
+| Response scrubbing | Records that do not belong to the question are removed from replies |
+| Serve-stale | Expired answers served when the upstreams fail or are slow (RFC 8767) |
 | DNSSEC preference | Signed upstream responses (AD flag or RRSIG) preferred over unsigned ones |
 | Upstream reply validation | Failed, truncated, malformed or mismatched replies are skipped; SERVFAIL when all fail (never cached) |
 | Local request checks | Invalid queries are answered NOTIMP, BADVERS or FORMERR without contacting an upstream ([details](#error-responses)) |
@@ -115,33 +122,77 @@ Two layers are merged at request time by `getConfig(env)`:
 
 | Variable | Default | Description |
 |---|---|---|
-| `MIN_WAIT_MS` | `"200"` | Minimum milliseconds to wait before returning an early block result |
-| `UPSTREAM_TIMEOUT_MS` | `"1500"` | Per-upstream fetch timeout; timed-out upstreams count as failed |
+| `UPSTREAM_TIMEOUT_MS` | `"2000"` | Per-upstream timeout; timed-out upstreams count as failed |
 | `MAX_DNS_MESSAGE_SIZE` | `"65535"` | Maximum accepted DNS message size in bytes (larger requests get HTTP 413) |
 
 ### Upstream servers
 
-Default value in `wrangler.toml`:
+Default value in `wrangler.toml` (the same list is built in and used when `UPSTREAM_SERVERS`
+is unset or blank):
 ```toml
 UPSTREAM_SERVERS = '''[
-  {"address": "https://dns.quad9.net/dns-query",
+  {"name": "Quad9",
+   "address": "https://dns.quad9.net/dns-query",
    "block_signals": ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]},
-  {"address": "https://security.cloudflare-dns.com/dns-query",
+  {"name": "Cloudflare Security",
+   "address": "https://security.cloudflare-dns.com/dns-query",
    "block_signals": ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]}
 ]'''
 ```
 
-- The defaults are two public resolvers (Quad9 + Cloudflare); no account needed.
-- Entries are queried **in parallel**; results are selected in **priority order** (index 0 first).
-- An entry is an `https://` URL, or an object with an `address` and its own
-  [block signals](#block-signals). Plain `http://` is rejected (RFC 8484 Section 5), and
-  redirects from an upstream are not followed.
-- Upstream certificates are always fully verified; Workers cannot skip verification or pin a
-  certificate.
-- `{PROFILE_ID}` in a URL is replaced at request time. For NextDNS, add this as the first entry:
-  `{"address": "https://dns.nextdns.io/{PROFILE_ID}", "block_signals": ["ede:15", "ede:16", "ede:17", "null_ip"]}`
+- The defaults are two public filtering resolvers over DoH; no account needed.
+- Upstreams are queried **in parallel**; results are selected in **priority order** (index 0
+  first). A block from any upstream wins.
 - To override via the dashboard, set `UPSTREAM_SERVERS` to a JSON array string. An invalid
   value makes every request fail with HTTP 500 (the log says why).
+
+An upstream is an `https://` URL or an object with these keys:
+
+| Key | Description |
+|---|---|
+| `address` | A DoH URL (`https://` only), or a DoT `host[:port]` (port 853 by default) |
+| `protocol` | `"doh"` (default) or `"dot"` |
+| `name` | Shown to clients as `{source}` in the [EDE text](#blocking-modes) instead of the address (up to 64 bytes) |
+| `block_signals` | Which replies count as a block; see [Block signals](#block-signals) |
+| `servers` | Instead of `address` and `protocol`: up to 16 `{"address", "protocol"}` servers of one provider, DoH and DoT mixed (a group) |
+| `strategy` | For a group: which of its servers to ask; see [Strategies](#strategies) |
+
+`{PROFILE_ID}` in an address is replaced with the request's profile ID. Give such an upstream
+a `name`, so the ID is not shown to clients. For NextDNS, add this as the first entry:
+`{"name": "NextDNS", "address": "https://dns.nextdns.io/{PROFILE_ID}", "block_signals": ["ede:15", "ede:16", "ede:17", "null_ip"]}`
+
+Upstream certificates are always verified, and redirects are not followed.
+
+#### DoT
+
+DoT works, but the default uses DoH only (dnsieve's default lists both): a Worker opens a new
+connection for every DoT query, while DoH reuses connections, so DoH is faster. A Worker also
+cannot reach Cloudflare's own IP ranges over TCP, so Cloudflare DoT servers such as
+`1.1.1.1:853` never answer. To add Quad9's DoT server, replace the Quad9 entry with a group:
+```json
+{"name": "Quad9", "strategy": "fastest",
+ "block_signals": ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"],
+ "servers": [
+   {"address": "https://dns.quad9.net/dns-query", "protocol": "doh"},
+   {"address": "dns.quad9.net:853", "protocol": "dot"}
+ ]}
+```
+
+#### Strategies
+
+Which servers of a group are asked for each query:
+
+| `strategy` | Servers asked |
+|---|---|
+| `"fastest"` **(default)** | All at once; the first usable answer wins |
+| `"adaptive"` | The fastest one so far, and now and then a second one |
+| `"failover"` | The first one in the listed order |
+| `"round_robin"` | Each in turn |
+| `"random"` | One at random |
+
+Only healthy servers are asked: a server that keeps failing is skipped for a while (up to
+5 minutes). When one server is asked and it is slow, the next one is asked alongside it.
+Each Worker instance tracks server health on its own.
 
 #### Block signals
 
@@ -182,6 +233,9 @@ Suggested values:
 | `WORKER_BLOCKED_CACHE_TTL_SECONDS` | `"86400"` | How long a blocked reply is kept in the edge cache. `0` = not cached |
 | `CACHE_RENEW_PERCENT` | `"10"` | Remaining-lifetime percentage that triggers a background refresh (`0` = off) |
 
+An answer is kept in the edge cache for its lowest record TTL, at most 7 days, but at least
+`WORKER_CACHE_TTL_SECONDS`.
+
 TTLs are set on each record in the response body, since OS-level DoH clients (such as
 iOS/macOS) ignore `Cache-Control`. `max-age` is the lowest TTL in the reply; for a reply
 with no answers, never above its SOA MINIMUM (RFC 8484 Section 5.1).
@@ -203,9 +257,26 @@ disable.
 
 ### What is cached
 
-- **Block:** returned and cached as soon as one upstream signals it.
+- **Block:** returned and cached as soon as one upstream signals it, whenever it arrives.
 - **Clean answer:** cached when every upstream answered and they agree on whether the name exists.
-- **Every upstream failed:** SERVFAIL, never cached.
+- **Every upstream failed:** the stale answer if there is one (see below), else SERVFAIL, never
+  cached.
+- **Local zone and minimal ANY answers:** built locally, never cached.
+
+### Serve-stale (RFC 8767)
+
+When the upstreams fail, an expired answer from the cache is served instead of SERVFAIL.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SERVE_STALE` | `"true"` | Serve expired answers when the upstreams fail or are slow |
+| `STALE_MAX_AGE` | `"86400"` | Seconds an answer is kept after it expires (1 to 604800) |
+| `STALE_TTL` | `"30"` | TTL of the records in a stale answer (1 to 3600) |
+| `STALE_RECHECK` | `"30"` | After a failed lookup, seconds to keep serving the stale answer before asking again (1 to 300) |
+| `STALE_CLIENT_TIMEOUT_MS` | `"1800"` | Serve the stale answer if the upstreams take longer than this; the lookup still finishes and updates the cache. `0` = only on failure. Ignored unless below `UPSTREAM_TIMEOUT_MS` |
+
+A stale answer carries Extended DNS Error 3 (Stale Answer), or 19 for NXDOMAIN. A blocked
+name stays blocked.
 
 ### Debug logging
 
@@ -224,13 +295,33 @@ of four modes:
 
 | `BLOCKING_MODE` | Description |
 |---|---|
-| `"null"` **(default)** | NOERROR with `A=0.0.0.0` / `AAAA=::` (Pi-hole NULL equivalent) |
+| `"null"` **(default)** | NOERROR with `A=BLOCKING_IPV4` / `AAAA=BLOCKING_IPV6`; other types get NODATA with a synthesized SOA |
 | `"nxdomain"` | NXDOMAIN (rcode=3), empty answer, synthesized SOA in the authority section |
 | `"nodata"` | NOERROR (rcode=0), empty answer, synthesized SOA in the authority section |
 | `"refused"` | REFUSED (rcode=5) |
 
-Blocked responses to EDNS clients carry Extended DNS Error 15 (Blocked) naming the blocking
-upstream.
+| Variable | Default | Description |
+|---|---|---|
+| `BLOCKING_IPV4` | `"0.0.0.0"` | The A answer in null mode |
+| `BLOCKING_IPV6` | `"::"` | The AAAA answer in null mode |
+| `BLOCKING_EDE_CODE` | `"0"` | Extended DNS Error added to blocked replies: `0` (none), `15` (Blocked), `16` (Censored) or `17` (Filtered) |
+| `BLOCKING_EDE_TEXT` | `"Blocked ({source})"` | Its text (up to 128 bytes); `{source}` is the blocking upstream's `name`, else its address |
+| `BLOCK_ALL_TYPES` | `"true"` | When a name's A, AAAA or HTTPS record is blocked, block every record type of that name |
+
+### Locally answered queries
+
+| Variable | Default | Description |
+|---|---|---|
+| `LOCAL_ZONES_ENABLED` | `"true"` | Answer special-use names locally (see below) |
+| `LOCAL_ZONES_EXCLUDE` | `"[]"` | JSON array of local zones to send upstream instead, e.g. `["home.arpa"]` |
+| `ANY_QUERIES` | `"minimal"` | `"minimal"`: answer ANY queries with one small record (RFC 8482); `"forward"`: ask the upstreams. dnsieve's `"minimal_udp"` forwards here, as DoH is not UDP |
+| `ANY_TTL` | `"3600"` | TTL of that minimal ANY answer |
+| `SCRUB_RESPONSES` | `"true"` | Remove records from upstream replies that do not belong to the question |
+
+Local zones are the special-use names that should never reach the internet (RFC 6761,
+RFC 6303), the same list as dnsieve: `localhost` gets loopback addresses; `invalid`, `test`,
+`local` and `onion` get NXDOMAIN; `home.arpa`, `service.arpa`, `resolver.arpa` and the
+reverse zones of private address ranges get empty answers.
 
 ## Privacy
 
@@ -303,13 +394,16 @@ below are added only when `DEBUG = "true"`, to keep responses small.
 | `X-Profile-Id` | `000000` | Profile ID used for this request |
 | `X-Blocked` | `true` | Whether the response was classified as blocked |
 | `X-Block-Signal` | `nxdomain_no_soa` | The block signal that matched (only on blocked responses) |
+| `X-Block-Source` | `Quad9` | The blocking upstream's name or address (only on blocked responses) |
+| `X-Stale` | `true` | The answer was served stale (RFC 8767) |
+| `X-Local` | `true` | The answer was built locally (local zone or minimal ANY) |
 | `X-Blocking-Mode` | `null` | Blocking mode used (only on blocked responses) |
 | `X-Upstream-Index` | `0` | Index of the upstream that provided the result |
 | `X-All-Responded` | `true` | Whether all upstreams responded before the result was returned |
 | `X-Client-Cache-TTL` | `1800` | The `Cache-Control: max-age` value |
 | `X-Worker-Version` | `1.0.0` | Version of the deployed worker |
 
-The edge-cache bookkeeping headers (`X-Worker-Cache-TTL`, `X-Cache-Inserted-At`) are internal and
+The edge-cache bookkeeping headers (`X-Worker-Cache-TTL`, `X-Worker-Stale-TTL`, `X-Cache-Inserted-At`) are internal and
 never sent to clients: an insertion timestamp on a shared cache entry would reveal when another
 client first looked the domain up.
 
@@ -322,8 +416,8 @@ client first looked the domain up.
 | `413` | DNS message exceeds `MAX_DNS_MESSAGE_SIZE` (default 65535 bytes) |
 | `415` | POST with wrong `Content-Type` (must be `application/dns-message`) |
 | `200` + SERVFAIL DNS body | No upstream gave a usable answer |
-| `200` + NOTIMP / BADVERS / FORMERR DNS body | Invalid wire query: unsupported opcode, EDNS version above 0, or malformed |
-| `500` | Invalid `UPSTREAM_SERVERS`, or an internal error |
+| `200` + NOTIMP / BADVERS / FORMERR DNS body | Invalid wire query: unsupported opcode, EDNS version above 0, malformed, or more than 8 records after the question |
+| `500` | An invalid setting (such as `UPSTREAM_SERVERS`), or an internal error |
 
 ## URL path and profile routing
 
@@ -359,18 +453,29 @@ https://your-worker.example.com/p-000000/dns-query?name=example.com&type=A
 - RFC 5155 - DNSSEC Hashed Authenticated Denial of Existence (NSEC3)
 - RFC 5452 - Measures for Making DNS More Resilient against Forged Answers (question matching)
 - RFC 5891 / IDNA 2008 - Internationalized Domain Names
+- RFC 6303 - Locally Served DNS Zones
 - RFC 6672 - DNAME Redirection in the DNS
+- RFC 6761 - Special-Use Domain Names
+- RFC 6762 - Multicast DNS (`local`)
 - RFC 6840 - Clarifications and Implementation Notes for DNS Security (DNSSEC) (the AD bit)
 - RFC 6891 - Extension Mechanisms for DNS (EDNS(0))
+- RFC 7686 - The ".onion" Special-Use Domain Name
+- RFC 7766 - DNS Transport over TCP
 - RFC 7830 - The EDNS(0) Padding Option
+- RFC 7858 - DNS over Transport Layer Security (DoT)
 - RFC 7871 - Client Subnet in DNS Queries (ECS)
 - RFC 7873 - Domain Name System (DNS) Cookies
+- RFC 8375 - Special-Use Domain 'home.arpa.'
 - RFC 8467 - Padding Policies for Extension Mechanisms for DNS (EDNS(0))
+- RFC 8482 - Providing Minimal-Sized Responses to DNS Queries That Have QTYPE=ANY
 - RFC 8484 - DNS Queries over HTTPS
 - RFC 8659 - DNS Certification Authority Authorization (CAA) Resource Record
+- RFC 8767 - Serving Stale Data to Improve DNS Resiliency
 - RFC 8906 - A Common Operational Problem in DNS Servers: Failure to Communicate (NOTIMP for unknown opcodes)
 - RFC 8914 - Extended DNS Errors
 - RFC 9460 - Service Binding via the DNS (SVCB and HTTPS)
+- RFC 9462 - Discovery of Designated Resolvers (`resolver.arpa`)
+- RFC 9665 - Service Registration Protocol for DNS-Based Service Discovery (`service.arpa`)
 - WHATWG URL Standard - IDN toASCII processing
 - Google / Cloudflare JSON DoH API convention
 
@@ -381,6 +486,7 @@ Only relevant when upgrading. These are ignored; delete them.
 | Variable | Reason |
 |---|---|
 | `CLIENT_CACHE_TTL_SECONDS` | client TTLs are no longer capped |
+| `MIN_WAIT_MS` | a block ends the wait whenever it arrives |
 
 ## License
 

@@ -8,17 +8,15 @@
 import { describe, it, expect } from "vitest";
 import { getConfig, GENERAL_PROFILE_ID, UPSTREAM_SERVERS } from "../../src/config.js";
 
+// The configured address of each upstream's first server.
+const addresses = (cfg) => cfg.UPSTREAMS.map(u => u.servers[0].address);
+
 describe("getConfig - invalid environment bindings", () => {
   // A NaN timeout aborts every fetch on the first tick, turning one typo in a
   // dashboard variable into SERVFAIL for every query.
   it("NaN UPSTREAM_TIMEOUT_MS falls back to the default", () => {
     const cfg = getConfig({ UPSTREAM_TIMEOUT_MS: "not-a-number" });
-    expect(cfg.UPSTREAM_TIMEOUT_MS).toBe(1500);
-  });
-
-  it("NaN MIN_WAIT_MS falls back to the default", () => {
-    const cfg = getConfig({ MIN_WAIT_MS: "abc" });
-    expect(cfg.MIN_WAIT_MS).toBe(200);
+    expect(cfg.UPSTREAM_TIMEOUT_MS).toBe(2000);
   });
 
   it("NaN MIN_CACHE_TTL_FLOOR falls back to the default", () => {
@@ -34,7 +32,7 @@ describe("getConfig - invalid environment bindings", () => {
 
   it("no numeric config value is ever NaN", () => {
     const cfg = getConfig({
-      MIN_WAIT_MS: "a", UPSTREAM_TIMEOUT_MS: "b", MIN_CACHE_TTL_FLOOR: "c",
+      UPSTREAM_TIMEOUT_MS: "b", MIN_CACHE_TTL_FLOOR: "c",
       WORKER_CACHE_TTL_SECONDS: "d", WORKER_BLOCKED_CACHE_TTL_SECONDS: "e",
       MIN_NEGATIVE_TTL: "f", CLIENT_BLOCKED_CACHE_TTL_SECONDS: "g",
       MAX_DNS_MESSAGE_SIZE: "h", CACHE_RENEW_PERCENT: "i",
@@ -62,7 +60,7 @@ describe("getConfig - invalid environment bindings", () => {
   it("empty or blank numeric field falls back to the default", () => {
     // Number("") is 0: a cleared dashboard field would otherwise become a 0 ms
     // upstream timeout and turn every query into SERVFAIL.
-    expect(getConfig({ UPSTREAM_TIMEOUT_MS: "" }).UPSTREAM_TIMEOUT_MS).toBe(1500);
+    expect(getConfig({ UPSTREAM_TIMEOUT_MS: "" }).UPSTREAM_TIMEOUT_MS).toBe(2000);
     expect(getConfig({ MAX_DNS_MESSAGE_SIZE: "  " }).MAX_DNS_MESSAGE_SIZE).toBe(65535);
   });
 
@@ -77,7 +75,7 @@ describe("getConfig - UPSTREAM_SERVERS parsing", () => {
   // silent switch to the built-in resolvers.
   const rejected = (value, pattern) => {
     const cfg = getConfig({ UPSTREAM_SERVERS: value });
-    expect(cfg.UPSTREAM_SERVERS).toEqual([]);
+    expect(cfg.UPSTREAMS).toEqual([]);
     expect(cfg.UPSTREAM_COUNT).toBe(0);
     expect(cfg.CONFIG_ERRORS).toHaveLength(1);
     expect(cfg.CONFIG_ERRORS[0]).toMatch(pattern);
@@ -107,14 +105,15 @@ describe("getConfig - UPSTREAM_SERVERS parsing", () => {
   it("an unset or blank binding uses the built-in list", () => {
     for (const value of [undefined, null, "", "   "]) {
       const cfg = getConfig({ UPSTREAM_SERVERS: value });
-      expect(cfg.UPSTREAM_SERVERS).toEqual(UPSTREAM_SERVERS.map(u => u.address));
+      expect(cfg.UPSTREAMS.map(u => u.name)).toEqual(UPSTREAM_SERVERS.map(u => u.name));
+      expect(cfg.UPSTREAMS.map(u => u.name)).toEqual(["Quad9", "Cloudflare Security"]);
       expect(cfg.CONFIG_ERRORS).toEqual([]);
     }
   });
 
   it("single-element array", () => {
     const cfg = getConfig({ UPSTREAM_SERVERS: '["https://dns.example.com/dns-query"]' });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(["https://dns.example.com/dns-query"]);
+    expect(addresses(cfg)).toEqual(["https://dns.example.com/dns-query"]);
     expect(cfg.UPSTREAM_COUNT).toBe(1);
     expect(cfg.CONFIG_ERRORS).toEqual([]);
   });
@@ -132,7 +131,7 @@ describe("getConfig - UPSTREAM_SERVERS parsing", () => {
     for (const entry of [address, { address }]) {
       const cfg = getConfig({ UPSTREAM_SERVERS: JSON.stringify([entry]) });
       expect(cfg.CONFIG_ERRORS).toEqual([`upstream[0] ${address}: must be an https URL`]);
-      expect(cfg.UPSTREAM_SERVERS).toEqual([]);
+      expect(cfg.UPSTREAMS).toEqual([]);
     }
   });
 
@@ -150,12 +149,12 @@ describe("getConfig - UPSTREAM_SERVERS parsing", () => {
   ])("accepts the https URL %s", (address) => {
     const cfg = getConfig({ UPSTREAM_SERVERS: JSON.stringify([address]) });
     expect(cfg.CONFIG_ERRORS).toEqual([]);
-    expect(cfg.UPSTREAM_SERVERS).toEqual([address]);
+    expect(addresses(cfg)).toEqual([address]);
   });
 
   it("accepts a binding that is already an array (a TOML array in [vars])", () => {
     const cfg = getConfig({ UPSTREAM_SERVERS: ["https://dns.example.com/dns-query"] });
-    expect(cfg.UPSTREAM_SERVERS).toEqual(["https://dns.example.com/dns-query"]);
+    expect(addresses(cfg)).toEqual(["https://dns.example.com/dns-query"]);
     expect(cfg.CONFIG_ERRORS).toEqual([]);
   });
 });
@@ -199,14 +198,13 @@ describe("getConfig - all fields have defaults when env is empty", () => {
   it("returns complete config with no env", () => {
     const cfg = getConfig();
     expect(cfg.GENERAL_PROFILE_ID).toBe(GENERAL_PROFILE_ID);
-    expect(typeof cfg.MIN_WAIT_MS).toBe("number");
     expect(typeof cfg.UPSTREAM_TIMEOUT_MS).toBe("number");
     expect(typeof cfg.MIN_CACHE_TTL_FLOOR).toBe("number");
     expect(typeof cfg.WORKER_CACHE_TTL_SECONDS).toBe("number");
     expect(typeof cfg.WORKER_BLOCKED_CACHE_TTL_SECONDS).toBe("number");
     expect(typeof cfg.MIN_NEGATIVE_TTL).toBe("number");
     expect(typeof cfg.CLIENT_BLOCKED_CACHE_TTL_SECONDS).toBe("number");
-    expect(Array.isArray(cfg.UPSTREAM_SERVERS)).toBe(true);
+    expect(Array.isArray(cfg.UPSTREAMS)).toBe(true);
     expect(typeof cfg.UPSTREAM_COUNT).toBe("number");
     expect(typeof cfg.MAX_DNS_MESSAGE_SIZE).toBe("number");
     expect(typeof cfg.DEBUG).toBe("boolean");

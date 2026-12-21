@@ -440,7 +440,7 @@ describe("cached and blocked replies fitted to each client", () => {
   it("a fresh block echoes the DO=1 client's DO bit", async () => {
     globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({ Status: 5 }, sentQuery(u, i)));
     const { response } = await dispatch(post(buildDnsQueryWithDo("ads.example.com", 1, 0, true)),
-      { env: { UPSTREAM_SERVERS: ONE, BLOCKING_MODE: "refused" } });
+      { env: { UPSTREAM_SERVERS: ONE, BLOCKING_MODE: "refused", BLOCKING_EDE_CODE: "15" } });
     const opt = parseOpt(await bytes(response));
     expect(opt.doBit).toBe(true);
     expect(opt.options.some(o => o.code === 15)).toBe(true); // EDE kept

@@ -7,7 +7,6 @@
 import { describe, it, expect } from "vitest";
 import {
   GENERAL_PROFILE_ID,
-  MIN_WAIT_MS,
   UPSTREAM_TIMEOUT_MS,
   MIN_CACHE_TTL_FLOOR,
   WORKER_CACHE_TTL_SECONDS,
@@ -26,17 +25,23 @@ import {
   getConfig,
 } from "../../src/config.js";
 
+// Every DoH server of the built-in upstreams: a group's servers, or a single
+// entry's address (DoH unless it says otherwise).
+const DEFAULT_DOH = UPSTREAM_SERVERS
+  .flatMap(u => u.servers || [{ address: u.address, protocol: u.protocol || "doh" }])
+  .filter(s => s.protocol === "doh");
+
 describe("Configuration constants", () => {
   it("GENERAL_PROFILE_ID is a 6-hex-char string", () => {
     expect(GENERAL_PROFILE_ID).toMatch(/^[0-9a-f]{6}$/);
   });
 
-  it("MIN_WAIT_MS is a positive number", () => {
-    expect(MIN_WAIT_MS).toBeGreaterThan(0);
+  it("UPSTREAM_TIMEOUT_MS defaults to 2000", () => {
+    expect(UPSTREAM_TIMEOUT_MS).toBe(2000);
   });
 
-  it("UPSTREAM_TIMEOUT_MS is greater than MIN_WAIT_MS", () => {
-    expect(UPSTREAM_TIMEOUT_MS).toBeGreaterThan(MIN_WAIT_MS);
+  it("MIN_WAIT_MS is no longer a setting", () => {
+    expect("MIN_WAIT_MS" in getConfig({ MIN_WAIT_MS: "200" })).toBe(false);
   });
 
   it("MIN_CACHE_TTL_FLOOR is at least 1", () => {
@@ -70,14 +75,13 @@ describe("Configuration constants", () => {
 
   it("getConfig reports the upstream count", () => {
     const cfg = getConfig({});
-    expect(cfg.UPSTREAM_COUNT).toBe(cfg.UPSTREAM_SERVERS.length);
+    expect(cfg.UPSTREAM_COUNT).toBe(cfg.UPSTREAMS.length);
+    expect(cfg.UPSTREAM_COUNT).toBe(2);
   });
 
-  it("all upstream URLs are valid HTTPS URLs", () => {
-    for (const { address: tmpl } of UPSTREAM_SERVERS) {
-      const resolved = tmpl.replace("{PROFILE_ID}", "aabbcc");
-      expect(() => new URL(resolved)).not.toThrow();
-      expect(new URL(resolved).protocol).toBe("https:");
+  it("every built-in DoH server is a valid HTTPS URL", () => {
+    for (const { address } of DEFAULT_DOH) {
+      expect(new URL(address.replace("{PROFILE_ID}", "aabbcc")).protocol).toBe("https:");
     }
   });
 
@@ -89,9 +93,7 @@ describe("Configuration constants", () => {
     // {PROFILE_ID} is an optional placeholder supported by buildUpstreamUrl().
     // Default upstream entries do not use it; profile-based resolvers (e.g. NextDNS)
     // can add it. We only assert that every URL is a valid HTTPS string.
-    for (const { address: tmpl } of UPSTREAM_SERVERS) {
-      expect(tmpl).toMatch(/^https:\/\//i);
-    }
+    for (const { address } of DEFAULT_DOH) expect(address).toMatch(/^https:\/\//i);
   });
 
   it("TTLs conform to reasonable real-world bounds", () => {
@@ -206,9 +208,10 @@ describe("getConfig - blocking env bindings", () => {
     expect(Object.prototype.hasOwnProperty.call(cfg, "BLOCKING_MODE")).toBe(true);
   });
 
-  it("BLOCKING_EDE_TEXT is not a config field (behaviour is hardcoded)", () => {
+  it("BLOCKING_EDE_TEXT defaults to 'Blocked ({source})' and BLOCKING_EDE_CODE to 0", () => {
     const cfg = getConfig({});
-    expect(Object.prototype.hasOwnProperty.call(cfg, "BLOCKING_EDE_TEXT")).toBe(false);
+    expect(cfg.BLOCKING_EDE_TEXT).toBe("Blocked ({source})");
+    expect(cfg.BLOCKING_EDE_CODE).toBe(0);
   });
 
   it("DNSSEC_PREFERENCE is not a config field (behaviour is hardcoded)", () => {

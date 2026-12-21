@@ -23,7 +23,39 @@ export function makeFakeCache() {
       const key = typeof req === "string" ? req : req.url;
       store.set(key, resp.clone());
     },
+    async delete(req) {
+      const key = typeof req === "string" ? req : req.url;
+      return store.delete(key);
+    },
+    // Keys of the stored answers, leaving out name blocks (BLOCK_ALL_TYPES).
+    answerKeys() {
+      return [...store.keys()].filter(k => !k.includes("/name/"));
+    },
+    // Keys of the stored name blocks.
+    nameKeys() {
+      return [...store.keys()].filter(k => k.includes("/name/"));
+    },
   };
+}
+
+// A DoH POST of wire query q.
+export function wirePost(q, path = "/dns-query") {
+  return new Request(`https://w.example${path}`, { method: "POST", headers: { "Content-Type": "application/dns-message" }, body: q });
+}
+
+// The body of resp as bytes.
+export async function bodyBytes(resp) {
+  return new Uint8Array(await resp.arrayBuffer());
+}
+
+// Makes the entries of cache whose key passes only look stored seconds ago.
+export async function ageCache(cache, seconds, only = () => true) {
+  for (const [key, stored] of cache.store) {
+    if (!only(key)) continue;
+    const headers = new Headers(stored.headers);
+    headers.set("x-cache-inserted-at", String(Math.floor(Date.now() / 1000) - seconds));
+    cache.store.set(key, new Response(await stored.clone().arrayBuffer(), { status: stored.status, headers }));
+  }
 }
 
 // Dispatches a request with a fake cache and ctx.
