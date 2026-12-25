@@ -278,10 +278,15 @@ describe("the built-in default", () => {
     }
   });
 
-  it("matches the list in wrangler.toml", () => {
-    const fromToml = getConfig(env).UPSTREAMS;
-    const builtIn = getConfig({}).UPSTREAMS;
-    expect(fromToml.map(u => ({ ...u, signals: signalNames(u.signals) })))
-      .toEqual(builtIn.map(u => ({ ...u, signals: signalNames(u.signals) })));
+  // A deployment may add upstreams of its own (such as NextDNS, which the
+  // README suggests adding first), but keeps the built-in ones as they are.
+  it("is in the list in wrangler.toml, in order", () => {
+    const shown = u => ({ ...u, signals: signalNames(u.signals) });
+    const fromToml = getConfig(env).UPSTREAMS.map(shown);
+    const builtIn = getConfig({}).UPSTREAMS.map(shown);
+    const byName = new Map(fromToml.map(u => [u.name, u]));
+    expect(builtIn.map(u => byName.get(u.name))).toEqual(builtIn);
+    const at = builtIn.map(u => fromToml.findIndex(t => t.name === u.name));
+    expect(at).toEqual([...at].sort((a, b) => a - b));
   });
 });
