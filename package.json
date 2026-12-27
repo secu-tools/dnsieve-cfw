@@ -19,11 +19,11 @@
     "test:live": "vitest run --config vitest.live.config.js"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.10.2",
-    "@cloudflare/workers-types": "^5.20261201.1",
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@cloudflare/workers-types": "^5.20261223.1",
     "@vitest/coverage-istanbul": "^5.1.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.170.0"
+    "wrangler": "^4.177.0"
   },
   "overrides": {
     "ws": "^8.23.1"
