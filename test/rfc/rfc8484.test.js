@@ -139,16 +139,6 @@ describe("RFC 8484 SS.4.2 - GET with ?dns= base64url", () => {
     expect(response.status).toBe(200);
   });
 
-  it("returns application/dns-message for wire GET", async () => {
-    globalThis.fetch = wirefetch();
-    const query = buildDnsQuery("example.com", 1);
-    const b64 = btoa(String.fromCharCode(...query))
-      .replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-    const req = new Request(`https://w.example.com/dns-query?dns=${b64}`);
-    const { response } = await dispatch(req);
-    expect(response.headers.get("content-type")).toContain("dns-message");
-  });
-
   // RFC 8484 S.4.1: server MUST return HTTP 400 when ?dns= is not valid base64url.
   it("returns 400 for invalid base64url characters in ?dns= (RFC 8484 S.4.1)", async () => {
     const req = new Request("https://w.example.com/dns-query?dns=%25%25%25");

@@ -162,7 +162,7 @@ describe("parsers do not read past the buffer", () => {
     expect(questions).toBeLessThanOrEqual(1);
   });
 
-  it("the rdata hex fallback stops at the end of the buffer", () => {
-    expect(parseRdata(new Uint8Array([0xaa, 0xbb]), 0, 999, 8)).toBe("aabb");
+  it("the generic rdata form stops at the end of the buffer", () => {
+    expect(parseRdata(new Uint8Array([0xaa, 0xbb]), 0, 999, 8)).toBe("\\# 2 aabb");
   });
 });

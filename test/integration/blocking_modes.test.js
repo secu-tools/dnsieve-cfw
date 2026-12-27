@@ -46,9 +46,7 @@ describe("Blocking mode: null (AAAA query)", () => {
     expect(json.Status).toBe(0);
     expect(json.Answer).toHaveLength(1);
     expect(json.Answer[0].type).toBe(28); // AAAA
-    // All zeros = ::
-    const data = json.Answer[0].data;
-    expect(data).toMatch(/^0+:.*:0+$/);
+    expect(json.Answer[0].data).toBe("::");
   });
 });
 

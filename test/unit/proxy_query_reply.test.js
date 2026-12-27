@@ -158,10 +158,10 @@ describe("RD=0 cannot get a name cached as blocked", () => {
 
 describe("jsonQtype", () => {
   it.each([
-    ["A", 1], ["AAAA", 28], ["HTTPS", 65], ["65", 65], ["TYPE65", 65], ["TYPE0", 0], ["65535", 65535],
+    ["A", 1], ["AAAA", 28], ["HTTPS", 65], ["65", 65], ["TYPE65", 65], ["65535", 65535],
   ])("%s is QTYPE %i", (t, n) => expect(jsonQtype(t)).toBe(n));
 
-  it.each(["FOO", "65536", "TYPE65536", "-1", "1.5", "TYPE", "A A", "123456"])("%s has no QTYPE", (t) => {
+  it.each(["FOO", "65536", "TYPE65536", "-1", "1.5", "TYPE", "A A", "123456", "0", "TYPE0", "1ABC"])("%s has no QTYPE", (t) => {
     expect(jsonQtype(t)).toBeNull();
   });
 });
@@ -374,6 +374,30 @@ describe("restampReply", () => {
     expect(parseOpt(restampReply(r.slice(), plain)).options.some(o => o.code === 8)).toBe(false);
   });
 
+  it("removes NSID for a query without it and keeps it for one with it (RFC 5001 Section 2.2)", () => {
+    const asked = queryWithOptions("example.com", 1, false, [{ code: 3, data: [] }]);
+    const r = appendOption(wireReply({ Status: 0 }, asked), NSID);
+    const nsid = (buf) => parseOpt(buf).options.filter(o => o.code === 3).map(o => [...o.data]);
+    expect(nsid(restampReply(r.slice(), asked))).toContainEqual([0x6e, 0x31]);
+    expect(nsid(restampReply(r.slice(), buildDnsQueryWithDo("example.com", 1, 0, false)))).toEqual([]);
+  });
+
+  it("keeps the other options, such as EDE, when it rewrites the OPT record", () => {
+    const withDo = buildDnsQueryWithDo("example.com", 1, 0, true);
+    const r = appendOption(wireReply({ Status: 0 }, withDo), [0, 15, 0, 2, 0, 15]);
+    const opt = parseOpt(restampReply(r, buildDnsQueryWithDo("example.com", 1, 0, false)));
+    expect(opt.doBit).toBe(false);
+    expect(opt.options.map(o => [o.code, ...o.data])).toEqual([[15, 0, 15]]);
+  });
+
+  it("removes only the OPT record", () => {
+    const plain = buildDnsResponse("example.com", "1.2.3.4");
+    const r = new Uint8Array([...plain, 0, 0, 41, 0x10, 0, 0, 0, 0x80, 0, 0, 0]);
+    r[11] += 1;
+    const q = buildDnsQuery("example.com", 1);
+    expect(restampReply(r, q)).toEqual(restampReply(plain.slice(), q));
+  });
+
   it("keeps the extended rcode when it rewrites the OPT record", () => {
     const q = buildDnsQueryWithDo("example.com", 1, 0, false);
     const r = wireReply({ Status: 0 }, buildDnsQueryWithDo("example.com", 1, 0, true));
@@ -391,10 +415,17 @@ describe("restampReply", () => {
 // Adds an ECS option (1.2.3.0/24, scope 24) to the OPT record at the end of a
 // reply whose only additional record is that OPT.
 function appendEcs(reply) {
-  const ecs = [0, 8, 0, 7, 0, 1, 24, 24, 1, 2, 3];
-  const out = new Uint8Array([...reply, ...ecs]);
+  return appendOption(reply, [0, 8, 0, 7, 0, 1, 24, 24, 1, 2, 3]);
+}
+
+// An NSID option holding "n1".
+const NSID = [0, 3, 0, 2, 0x6e, 0x31];
+
+// Adds one option, given in wire form, to such a reply.
+function appendOption(reply, option) {
+  const out = new Uint8Array([...reply, ...option]);
   const rdlenOff = reply.length - 2;
-  const rdlen = ((reply[rdlenOff] << 8) | reply[rdlenOff + 1]) + ecs.length;
+  const rdlen = ((reply[rdlenOff] << 8) | reply[rdlenOff + 1]) + option.length;
   out[rdlenOff] = rdlen >> 8; out[rdlenOff + 1] = rdlen & 0xff;
   return out;
 }
@@ -403,6 +434,62 @@ describe("cached and blocked replies fitted to each client", () => {
   const answer = () => vi.fn(async (u, i) => wireReplyResponse({
     Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }],
   }, sentQuery(u, i)));
+
+  it("a cache hit carries the upstream's NSID only to a client that asked for it", async () => {
+    globalThis.fetch = vi.fn(async (u, i) => {
+      const reply = wireReply({
+        Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }],
+      }, buildDnsQueryWithDo("example.com", 1, 0, true));
+      return new Response(appendOption(reply, NSID), { headers: { "Content-Type": "application/dns-message" } });
+    });
+    const cache = makeFakeCache();
+    const env = { UPSTREAM_SERVERS: ONE, PRIVACY_NSID_MODE: "forward" };
+    const ask = async (q) => parseOpt(await bytes((await dispatch(post(q), { cache, env })).response)).options.map(o => o.code);
+    const asking = () => queryWithOptions("example.com", 1, false, [{ code: 3, data: [] }]);
+    expect(await ask(asking())).toContain(3);
+    const calls = globalThis.fetch.mock.calls.length;
+    expect(await ask(buildDnsQueryWithDo("example.com", 1, 0, false))).not.toContain(3);
+    expect(globalThis.fetch.mock.calls.length).toBe(calls); // served from cache
+  });
+
+  it("sets RA=1 whatever the upstream says, fresh and from the cache", async () => {
+    globalThis.fetch = vi.fn(async (u, i) => {
+      const reply = wireReply({
+        Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "1.2.3.4" }],
+      }, sentQuery(u, i));
+      reply[3] &= 0x7f;
+      return new Response(reply, { headers: { "Content-Type": "application/dns-message" } });
+    });
+    const env = { UPSTREAM_SERVERS: ONE };
+    const cache = makeFakeCache();
+    for (let i = 0; i < 2; i++) {
+      const buf = await bytes((await dispatch(post(buildDnsQuery("example.com", 1)), { cache, env })).response);
+      expect(buf[3] & 0x80).toBe(0x80);
+    }
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    const { response } = await dispatch(jsonGet("name=example.com&type=A"), { env });
+    expect((await response.json()).RA).toBe(true);
+  });
+
+  it("answers NSID itself in substitute mode on every reply, errors included", async () => {
+    const env = { UPSTREAM_SERVERS: ONE, PRIVACY_NSID_MODE: "substitute", PRIVACY_NSID_VALUE: "w1" };
+    const nsid = async (query) => {
+      const buf = await bytes((await dispatch(post(query), { env })).response);
+      return parseOpt(buf).options.filter(o => o.code === 3).map(o => String.fromCharCode(...o.data));
+    };
+    const asking = (name = "example.com") => queryWithOptions(name, 1, false, [{ code: 3, data: [] }]);
+
+    globalThis.fetch = answer();
+    expect(await nsid(asking())).toEqual(["w1"]);
+    expect(await nsid(asking("localhost"))).toEqual(["w1"]);
+    const notimp = asking(); notimp[2] |= 0x10; // opcode 2
+    expect(await nsid(notimp)).toEqual(["w1"]);
+    const badvers = asking(); badvers[badvers.length - 4 - 5] = 1; // EDNS version 1
+    expect(await nsid(badvers)).toEqual(["w1"]);
+    globalThis.fetch = vi.fn(async () => new Response("down", { status: 503 }));
+    expect(await nsid(asking())).toEqual(["w1"]);
+    expect(await nsid(buildDnsQueryWithDo("example.com", 1, 0, false))).toEqual([]);
+  });
 
   it("a cache hit echoes the second client's case (DNS 0x20), not the first's", async () => {
     globalThis.fetch = answer();

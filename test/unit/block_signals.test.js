@@ -514,7 +514,7 @@ describe("handler: caching rules", () => {
     expect(cache.answerKeys()).toHaveLength(1);
   });
 
-  it("does not cache a block seen only after every upstream settled, if one failed", async () => {
+  it("caches a block seen only after every upstream settled, if one failed", async () => {
     globalThis.fetch = routeFetch({
       u1: () => new Response("down", { status: 503 }),
       u2: async () => { await sleep(5); return wireResp(buildDnsResponse("ads.example", "0.0.0.0", 300)); },
@@ -524,7 +524,7 @@ describe("handler: caching rules", () => {
       cache, env: { UPSTREAM_SERVERS: JSON.stringify([U1, U2]) },
     });
     expect(response.headers.get("X-Blocked")).toBe("true");
-    expect(cache.store.size).toBe(0);
+    expect(cache.answerKeys()).toHaveLength(1);
   });
 
   it("does not cache when the upstreams disagree on NXDOMAIN", async () => {

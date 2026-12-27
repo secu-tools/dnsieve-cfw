@@ -8,7 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { scrubWire } from "../../src/scrub.js";
 import { buildDnsQuery, buildDnsQueryWithDo, buildDnsResponse, wireToJson } from "../../src/dns.js";
-import { wireReply, wireReplyResponse, sentQuery } from "../helpers/wire.js";
+import { wireName, wireReply, wireReplyResponse, sentQuery } from "../helpers/wire.js";
 import { dispatch } from "../helpers/worker.js";
 
 const rr = (name, type, data, TTL = 300) => ({ name, type, TTL, data });
@@ -215,5 +215,102 @@ describe("SCRUB_RESPONSES in the handler", () => {
   it("keeps it when turned off", async () => {
     const j = await (await ask({ SCRUB_RESPONSES: "false" })).response.json();
     expect(j.Answer.map(r => r.name)).toEqual(["example.com.", "bank.example."]);
+  });
+});
+
+// The cases of dnsieve's dnsmsg scrub tests that need whole RDATA: records are
+// { owner, type, rdata }, and names in them may be compressed.
+describe("scrubWire decides as dnsieve does", () => {
+  const u16 = (v) => [(v >> 8) & 0xff, v & 0xff];
+  const u32 = (v) => [...u16(v >>> 16), ...u16(v & 0xffff)];
+  // Octets are used as given.
+  const nm = (n) => (Array.isArray(n) ? n : wireName(n));
+  const rec = (owner, type, rdata) => ({ owner, type, rdata });
+  const A = (o) => rec(o, 1, [192, 0, 2, 1]);
+  const AAAA = (o) => rec(o, 28, [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+  const NS = (o, target) => rec(o, 2, nm(target));
+  const SOA = (o, mname = "ns.example.com.", rname = "h.example.com.") => rec(o, 6, [...nm(mname), ...nm(rname), ...[1, 2, 3, 4, 60].flatMap(u32)]);
+  const MX = (o, target) => rec(o, 15, [...u16(10), ...nm(target)]);
+  const TXT = (o) => rec(o, 16, [1, 0x78]);
+  const SRV = (o, target) => rec(o, 33, [...u16(1), ...u16(2), ...u16(53), ...nm(target)]);
+  const DS = (o) => rec(o, 43, [...u16(1234), 8, 2, 0xab, 0xcd]);
+  const RRSIG = (o, covered, signer) => rec(o, 46, [...u16(covered), 8, 2, ...u32(300), ...u32(2), ...u32(1), ...u16(9), ...nm(signer), 0xab]);
+  const NSEC = (o, next) => rec(o, 47, [...nm(next), 0, 1, 0x40]);
+  const NSEC3 = (o) => rec(o, 50, [1, 0, ...u16(0), 0, 1, 0xab]);
+  const HTTPS = (o, target) => rec(o, 65, [...u16(1), ...nm(target)]);
+
+  function message(name, qtype, { rcode = 0, answer = [], authority = [], additional = [] }) {
+    const buf = [...buildDnsQuery(name, qtype)];
+    buf[2] = 0x81;
+    buf[3] = 0x80 | rcode;
+    buf[7] = answer.length;
+    buf[9] = authority.length;
+    buf[11] = additional.length;
+    for (const r of [...answer, ...authority, ...additional]) {
+      buf.push(...nm(r.owner), ...u16(r.type), ...u16(1), ...u32(300), ...u16(r.rdata.length), ...r.rdata);
+    }
+    return new Uint8Array(buf);
+  }
+
+  const Z = "example.com.";
+  const junk = A("junk.example."); // removed: the message has to be rebuilt
+
+  it.each([
+    ["the zone's NSEC proofs of an NXDOMAIN, not those of other zones", "nope.example.com", 1, {
+      rcode: 3,
+      authority: [
+        SOA(Z), RRSIG(Z, 6, Z), NSEC(Z, "a.example.com."), RRSIG(Z, 47, Z),
+        NSEC("mail.example.com.", "z.example.com."), RRSIG("mail.example.com.", 47, Z),
+        NS("bank.example.net.", "ns.evil.example."), SOA("evil.example."), NSEC("x.evil.example.", "y.evil.example."),
+      ],
+    }, [[], [`${Z} 6`, `${Z} 46`, `${Z} 47`, `${Z} 46`, "mail.example.com. 47", "mail.example.com. 46"], []]],
+    ["the zone's NSEC3 proofs of an NXDOMAIN, not those of other zones", "nope.example.com", 1, {
+      rcode: 3,
+      authority: [SOA(Z), NSEC3("abc123.example.com."), RRSIG("abc123.example.com.", 50, Z), NSEC3("abc123.example.net.")],
+    }, [[], [`${Z} 6`, "abc123.example.com. 50", "abc123.example.com. 46"], []]],
+    ["a wildcard proof of the zone that signed the answer", "a.wild.example.com", 1, {
+      answer: [A("a.wild.example.com."), RRSIG("a.wild.example.com.", 1, Z)],
+      authority: [NSEC("*.wild.example.com.", "z.example.com."), RRSIG("*.wild.example.com.", 47, Z)],
+      additional: [junk],
+    }, [["a.wild.example.com. 1", "a.wild.example.com. 46"], ["*.wild.example.com. 47", "*.wild.example.com. 46"], []]],
+    ["no proof by a signer that is not above the name", "www.example.com", 1, {
+      answer: [A("www.example.com.")],
+      authority: [NSEC("a.evil.example.", "b.evil.example."), RRSIG("a.evil.example.", 47, "evil.example.")],
+    }, [["www.example.com. 1"], [], []]],
+    ["the NS and DS of the zone with their glue, not those of other zones", "www.example.com", 1, {
+      answer: [A("www.example.com.")],
+      authority: [NS(Z, "ns1.example.com."), DS(Z), NS("example.org.", "ns1.example.org."), DS("child.www.example.com.")],
+      additional: [A("ns1.example.com."), AAAA("ns1.example.com."), A("ns1.example.org.")],
+    }, [["www.example.com. 1"], [`${Z} 2`, `${Z} 43`], ["ns1.example.com. 1", "ns1.example.com. 28"]]],
+    ["the addresses of MX, SRV and HTTPS targets, in any case", "example.com", 255, {
+      answer: [MX(Z, "MX.example.com."), SRV(Z, "sip.example.com."), HTTPS(Z, "cdn.example.net.")],
+      additional: [
+        A("mx.example.com."), RRSIG("mx.example.com.", 1, Z), AAAA("sip.example.com."), A("cdn.example.net."),
+        A("unrelated.example."), TXT("mx.example.com."),
+      ],
+    }, [[`${Z} 15`, `${Z} 33`, `${Z} 65`], [], ["mx.example.com. 1", "mx.example.com. 46", "sip.example.com. 28", "cdn.example.net. 1"]]],
+    ["the addresses of an HTTPS record whose target is its own name", "example.com", 65, {
+      answer: [HTTPS(Z, ".")],
+      additional: [A(Z), AAAA(Z), junk],
+    }, [[`${Z} 65`], [], [`${Z} 1`, `${Z} 28`]]],
+  ])("keeping %s", (_, name, qtype, msg, want) => {
+    const out = scrubWire(message(name, qtype, msg));
+    expect(sections(out)).toEqual(want);
+    expect(out[3] & 0x0f).toBe(msg.rcode ?? 0);
+  });
+
+  it("with names in RDATA that point into a removed record written out", () => {
+    const P = [0xc0, 29]; // the owner of the first record, after the question
+    const out = scrubWire(message("example.com", 255, {
+      answer: [
+        A("host.example.net."),
+        MX(Z, [2, 0x6d, 0x78, ...P]), // mx
+        SRV(Z, [3, 0x73, 0x69, 0x70, ...P]), // sip
+        SOA(Z, [2, 0x6e, 0x73, ...P], [1, 0x68, ...P]), // ns, h
+      ],
+    }));
+    expect(wireToJson(out).Answer.map(r => r.data)).toEqual([
+      "10 mx.host.example.net.", "1 2 53 sip.host.example.net.", "ns.host.example.net. h.host.example.net. 1 2 3 4 60",
+    ]);
   });
 });

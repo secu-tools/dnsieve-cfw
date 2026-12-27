@@ -360,8 +360,7 @@ describe("blocked verdicts reach the edge cache", () => {
     expect(second.response.headers.get("X-Blocked")).toBe("true");
   });
 
-  it("does not cache when an upstream failed to answer", async () => {
-    // Preserves the phase-2 rule: only cache when every upstream responded.
+  it("caches a block when an upstream failed to answer", async () => {
     let call = 0;
     globalThis.fetch = vi.fn(async () => {
       if (call++ === 0) {
@@ -378,6 +377,6 @@ describe("blocked verdicts reach the edge cache", () => {
     });
 
     expect(response.headers.get("X-Blocked")).toBe("true");
-    expect(cache.store.size).toBe(0);
+    expect(cache.answerKeys()).toHaveLength(1);
   });
 });

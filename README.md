@@ -8,6 +8,14 @@ built-in blocking detection, per-profile routing, and dual-layer caching.
 > <https://github.com/secu-tools/dnsieve>. Prefer it for higher throughput or self-hosted
 > deployment outside Cloudflare Workers.
 
+<div align="center">
+
+Watch how the two versions differ:
+
+[<img src="docs/images/compare-video.png" alt="Watch the DNSieve and dnsieve-cfw comparison video on YouTube" width="560">](https://youtu.be/Nznuswi8Mv8)
+
+</div>
+
 If you hit a problem, open a report in the [Issues](../../issues) section with the app version
 and commit sha, steps to reproduce, and a screenshot when possible.
 
@@ -33,7 +41,10 @@ and fans them out concurrently to multiple upstream DNS providers (DoH or DoT). 
 |---|---|
 | RFC 8484 compliant | Wire-format GET (`?dns=`) and POST |
 | JSON DoH | `?name=example.com&type=A` (Google/Cloudflare convention); works with any upstream |
-| IDN / Unicode domains | JSON `?name=` normalised to Punycode |
+| IDN / Unicode domains | JSON `?name=` normalised to Punycode; a Unicode name IDNA 2008 does not allow, such as an emoji, gets HTTP 400 |
+| JSON names | Replies keep the client's upper and lower case and end names with a dot; special characters are written `\.`, `\\` or `\DDD`, in `?name=` too |
+| JSON types | `?type=` takes a name, a number or `TYPEnnn` |
+| JSON record data | Zone file text, as each type's RFC defines it; other types as `\# <length> <hex>` (RFC 3597) |
 | Multi-upstream fan-out | All upstreams queried concurrently; best result selected by priority |
 | Upstream groups | Several DoH and DoT servers per upstream, picked by strategy: `fastest`, `adaptive`, `failover`, `round_robin`, `random` |
 | Server health | Failing servers skipped for a while; a slow server gets a second one asked alongside it |
@@ -47,7 +58,7 @@ and fans them out concurrently to multiple upstream DNS providers (DoH or DoT). 
 | Response scrubbing | Records that do not belong to the question are removed from replies |
 | Serve-stale | Expired answers served when the upstreams fail or are slow (RFC 8767) |
 | DNSSEC preference | Signed upstream responses (AD flag or RRSIG) preferred over unsigned ones |
-| Upstream reply validation | Failed, truncated, malformed or mismatched replies are skipped; SERVFAIL when all fail (never cached) |
+| Upstream reply validation | Failed, truncated, malformed or mismatched replies are skipped; SERVFAIL when all fail |
 | Local request checks | Invalid queries are answered NOTIMP, BADVERS or FORMERR without contacting an upstream ([details](#error-responses)) |
 | Per-profile routing | URL path `/p-{6 hex chars}` selects the profile ID for `{PROFILE_ID}` upstream templates |
 | Dual-layer caching | Edge cache (`caches.default`) + `Cache-Control` for clients |
@@ -229,19 +240,21 @@ Suggested values:
 | `MIN_CACHE_TTL_FLOOR` | `"600"` | Minimum record TTL sent to clients. `0` = upstream TTLs as-is |
 | `MIN_NEGATIVE_TTL` | `"600"` | Minimum time clients cache "does not exist" answers. `0` = as the domain owner set it |
 | `CLIENT_BLOCKED_CACHE_TTL_SECONDS` | `"86400"` | TTL clients get for a blocked reply |
-| `WORKER_CACHE_TTL_SECONDS` | `"1800"` | Minimum time an answer is kept in the edge cache. `0` = no minimum |
+| `WORKER_CACHE_TTL_SECONDS` | `"1800"` | Minimum time an answer is kept in the edge cache, also one with a TTL of 0. `0` = no minimum, and an answer with a TTL of 0 is not cached |
 | `WORKER_BLOCKED_CACHE_TTL_SECONDS` | `"86400"` | How long a blocked reply is kept in the edge cache. `0` = not cached |
 | `CACHE_RENEW_PERCENT` | `"10"` | Remaining-lifetime percentage that triggers a background refresh (`0` = off) |
 
 An answer is kept in the edge cache for its lowest record TTL, at most 7 days, but at least
-`WORKER_CACHE_TTL_SECONDS`.
+`WORKER_CACHE_TTL_SECONDS`. The SOA of a negative answer counts for at most its MINIMUM
+(RFC 2308 Section 5), and the `Age` of a DoH reply is taken off every TTL (RFC 8484 Section 5.1).
 
 TTLs are set on each record in the response body, since OS-level DoH clients (such as
 iOS/macOS) ignore `Cache-Control`. `max-age` is the lowest TTL in the reply; for a reply
 with no answers, never above its SOA MINIMUM (RFC 8484 Section 5.1).
 
-- **Answers:** `max(upstream TTL, MIN_CACHE_TTL_FLOOR)`, capped on a cache hit at the time the
-  entry has left.
+- **Answers:** `max(upstream TTL, MIN_CACHE_TTL_FLOOR)`.
+- **Cache hits:** `max(min(upstream TTL, max(1, seconds left)), MIN_CACHE_TTL_FLOOR)`. An upstream
+  TTL of 0 stays 0 without a floor, and `MIN_CACHE_TTL_FLOOR` can outlast the entry.
 - **Negative answers (NXDOMAIN / NODATA):** the SOA TTL is raised to `MIN_NEGATIVE_TTL` (its
   MINIMUM too, for clients without DNSSEC).
 - **Blocked replies:** `CLIENT_BLOCKED_CACHE_TTL_SECONDS`. A domain removed from a blocklist
@@ -252,18 +265,20 @@ with no answers, never above its SOA MINIMUM (RFC 8484 Section 5.1).
 
 When a cache hit has less than `CACHE_RENEW_PERCENT`% of its worker-side TTL remaining, the
 cached response is returned immediately and a background re-query (via `ctx.waitUntil()`)
-refreshes the edge cache using the normal cache-miss rules. Set `CACHE_RENEW_PERCENT = 0` to
-disable.
+refreshes the edge cache using the normal cache-miss rules. One that did not update the cache
+is not repeated for `STALE_RECHECK` seconds. Set `CACHE_RENEW_PERCENT = 0` to disable.
 
 ### What is cached
 
-- **Block:** returned and cached as soon as one upstream signals it, whenever it arrives.
+- **Block:** returned and cached as soon as one upstream signals it, whenever it arrives and
+  whether or not the others answered.
 - **Clean answer:** cached when every upstream answered and they agree on whether the name exists.
-- **Every upstream failed:** the stale answer if there is one (see below), else SERVFAIL, never
-  cached.
+- **Every upstream failed:** the stale answer if there is one (see below), else SERVFAIL. The
+  same query is not sent again for `FAILURE_TTL` seconds, doubling with each failure in a row up
+  to `STALE_RECHECK` (RFC 9520). Failures are kept per worker instance and never in the edge cache.
 - **Local zone and minimal ANY answers:** built locally, never cached.
 
-### Serve-stale (RFC 8767)
+### Serve-stale (RFC 8767) and failed lookups (RFC 9520)
 
 When the upstreams fail, an expired answer from the cache is served instead of SERVFAIL.
 
@@ -272,11 +287,12 @@ When the upstreams fail, an expired answer from the cache is served instead of S
 | `SERVE_STALE` | `"true"` | Serve expired answers when the upstreams fail or are slow |
 | `STALE_MAX_AGE` | `"86400"` | Seconds an answer is kept after it expires (1 to 604800) |
 | `STALE_TTL` | `"30"` | TTL of the records in a stale answer (1 to 3600) |
-| `STALE_RECHECK` | `"30"` | After a failed lookup, seconds to keep serving the stale answer before asking again (1 to 300) |
+| `STALE_RECHECK` | `"30"` | After a failed lookup, seconds to keep serving the stale answer before asking again (1 to 300). Also the wait before an unsuccessful background refresh is repeated |
+| `FAILURE_TTL` | `"2"` | Seconds a lookup no upstream answered is not repeated (1 to 300); doubles with each failure in a row, up to `STALE_RECHECK` |
 | `STALE_CLIENT_TIMEOUT_MS` | `"1800"` | Serve the stale answer if the upstreams take longer than this; the lookup still finishes and updates the cache. `0` = only on failure. Ignored unless below `UPSTREAM_TIMEOUT_MS` |
 
 A stale answer carries Extended DNS Error 3 (Stale Answer), or 19 for NXDOMAIN. A blocked
-name stays blocked.
+name stays blocked. An answer with a TTL of 0 is never served stale.
 
 ### Debug logging
 
@@ -371,6 +387,8 @@ A client that sends padding always gets a padded reply.
 | `"forward"` | NSID requests and response data passed through. |
 | `"substitute"` | Proxy answers NSID itself with `PRIVACY_NSID_VALUE`; upstream identity stays hidden. |
 
+An NSID is sent only to clients that request it.
+
 > [!NOTE]
 > Cloudflare itself still processes all traffic as the underlying platform. These measures
 > reduce exposure to upstream resolvers, not Cloudflare infrastructure-level visibility.
@@ -446,13 +464,14 @@ https://your-worker.example.com/p-000000/dns-query?name=example.com&type=A
 - RFC 2782 - A DNS RR for specifying the location of services (SRV)
 - RFC 3225 - Indicating Resolver Support of DNSSEC (the DO bit)
 - RFC 3596 - DNS Extensions to Support IP Version 6 (AAAA)
+- RFC 3597 - Handling of Unknown DNS Resource Record (RR) Types
 - RFC 4034 - Resource Records for the DNS Security Extensions
 - RFC 4035 - Protocol Modifications for the DNS Security Extensions
 - RFC 4343 - DNS Case-Insensitivity
 - RFC 5001 - DNS Name Server Identifier (NSID) option
 - RFC 5155 - DNSSEC Hashed Authenticated Denial of Existence (NSEC3)
 - RFC 5452 - Measures for Making DNS More Resilient against Forged Answers (question matching)
-- RFC 5891 / IDNA 2008 - Internationalized Domain Names
+- RFC 5891, 5892, 5893 / IDNA 2008 - Internationalized Domain Names
 - RFC 6303 - Locally Served DNS Zones
 - RFC 6672 - DNAME Redirection in the DNS
 - RFC 6761 - Special-Use Domain Names
@@ -474,6 +493,7 @@ https://your-worker.example.com/p-000000/dns-query?name=example.com&type=A
 - RFC 8906 - A Common Operational Problem in DNS Servers: Failure to Communicate (NOTIMP for unknown opcodes)
 - RFC 8914 - Extended DNS Errors
 - RFC 9460 - Service Binding via the DNS (SVCB and HTTPS)
+- RFC 9520 - Negative Caching of DNS Resolution Failures
 - RFC 9462 - Discovery of Designated Resolvers (`resolver.arpa`)
 - RFC 9665 - Service Registration Protocol for DNS-Based Service Discovery (`service.arpa`)
 - WHATWG URL Standard - IDN toASCII processing

@@ -8,8 +8,6 @@
 //   - buildErrorResponse (SERVFAIL) and buildBlockedResponse MUST mirror the RD bit,
 //     OPCODE, and CD bit from the original query (RFC 1035 S.4.1.1,
 //     RFC 4035 S.3.1.6).
-//   - clearDoBitInResponse MUST clear the DO bit for non-DO clients
-//     (RFC 6891 S.6.1.4 / RFC 3225).
 //   - getConfig MUST NOT throw when UPSTREAM_SERVERS is not a JSON array
 //     (null, object, number, string, malformed); it reports a config error.
 
@@ -18,10 +16,6 @@ import {
   buildErrorResponse,
   buildBlockedResponse,
   buildDnsQuery,
-  clearDoBitInResponse,
-  hasDoBit,
-  buildDnsQueryWithDo,
-  processEdnsOutgoing,
 } from "../../src/dns.js";
 import { getConfig, UPSTREAM_SERVERS } from "../../src/config.js";
 
@@ -222,68 +216,6 @@ describe("RFC 4035 S.3.1.6 - CD bit mirroring in buildBlockedResponse", () => {
     expect(resp[3] & 0x80).toBe(0x80); // RA=1
     expect(resp[3] & 0x0f).toBe(3);    // NXDOMAIN
     expect(resp[3] & 0x60).toBe(0);    // Z bits remain 0
-  });
-});
-
-// ---------------------------------------------------------------------------
-// RFC 6891 S.6.1.4 / RFC 3225 - DO bit mirroring
-// ---------------------------------------------------------------------------
-
-describe("RFC 6891 S.6.1.4 - clearDoBitInResponse", () => {
-  function makeResponseWithDo(doBit) {
-    // Build a minimal response buffer with an OPT record.
-    // Use processEdnsOutgoing on a plain query to get a buffer with OPT.
-    const cfg = getConfig({});
-    const query = buildDnsQuery("example.com", 1);
-    const withOpt = processEdnsOutgoing(query, cfg, null);
-    // processEdnsOutgoing always sets DO=1. Build a minimal 12-byte response
-    // header and append the OPT from the query as a stand-in (enough for tests).
-    const resp = new Uint8Array(withOpt.length);
-    resp.set(withOpt);
-    // Set QR=1 so it looks like a response
-    resp[2] |= 0x80;
-    return resp;
-  }
-
-  it("clears DO=1 to DO=0 in a response with OPT", () => {
-    const resp = makeResponseWithDo(true);
-    // Verify DO is initially set after processEdnsOutgoing
-    expect(hasDoBit(resp)).toBe(true);
-    const cleared = clearDoBitInResponse(resp);
-    expect(hasDoBit(cleared)).toBe(false);
-  });
-
-  it("returns buffer unchanged when DO is already 0", () => {
-    const query = buildDnsQuery("example.com", 1);
-    // buildDnsQuery has no OPT record, so hasDoBit is false
-    expect(hasDoBit(query)).toBe(false);
-    const result = clearDoBitInResponse(query);
-    expect(result).toBe(query); // same reference - no copy made
-  });
-
-  it("returns buffer unchanged when there is no OPT record", () => {
-    const buf = new Uint8Array(20);
-    buf[10] = 0; buf[11] = 0; // ARCOUNT=0
-    const result = clearDoBitInResponse(buf);
-    expect(result).toBe(buf);
-  });
-
-  it("returns short buffer unchanged", () => {
-    const buf = new Uint8Array(6);
-    const result = clearDoBitInResponse(buf);
-    expect(result).toBe(buf);
-  });
-
-  it("DO bit clearing does not affect other EDNS options", () => {
-    // Build a query with OPT, which processEdnsOutgoing populates with DO=1
-    const cfg = getConfig({});
-    const query = buildDnsQuery("example.com", 1);
-    const withOpt = processEdnsOutgoing(query, cfg, null);
-    expect(hasDoBit(withOpt)).toBe(true);
-    const cleared = clearDoBitInResponse(withOpt);
-    expect(hasDoBit(cleared)).toBe(false);
-    // Length should be unchanged (only a bit was cleared)
-    expect(cleared.length).toBe(withOpt.length);
   });
 });
 

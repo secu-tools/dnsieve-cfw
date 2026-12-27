@@ -7,16 +7,15 @@
 //   - RFC 8484 SS.4.1 (DNS ID MUST be 0; client ID preserved and restored on reply)
 //   - RFC 8484 SS.4.2.1 (HTTP status codes; SERVFAIL returned as HTTP 200 per spec)
 //   - RFC 8484 SS.4.2.1 (Content-Type, cache headers)
-//   - RFC 5891 / IDNA 2008 (IDN normalisation via toASCII)
-//   - WHATWG URL Standard SS.3.3 (IDN toASCII)
+//   - RFC 5891 / IDNA 2008 (IDNs in JSON queries)
 //   - Google/Cloudflare JSON DoH API convention
 
 import {
   GENERAL_PROFILE_ID,
   getConfig,
 } from "./config.js";
-import { bytesToHex, hasNsidRequest, injectNsidToResponse, injectEdeToResponse, parseOpt, stripDnssecFromWire, stripDnssecFromJson, restampReply, jsonQtype, buildJsonWireQuery, extractQueryNameType, buildBlockedResponse, buildErrorResponse, queryRejection, queryScreen, shapeTtlsWire, shapeTtlsJson, base64urlToBytes, forwardedEcsSubnet, forwardedJsonEcsSubnet, blockedSoaData, padMessage, queryHasPadding, wireToJson, RESPONSE_PADDING_BLOCK } from "./dns.js";
-import { askUpstream } from "./upstream.js";
+import { bytesToHex, hasDoBit, hasNsidRequest, injectNsidToResponse, injectEdeToResponse, stripDnssecFromWire, stripDnssecFromJson, restampReply, respellJsonName, jsonQtype, buildJsonWireQuery, extractQueryNameType, buildBlockedResponse, buildErrorResponse, queryRejection, queryScreen, shapeTtlsWire, shapeTtlsJson, base64urlToBytes, forwardedEcsSubnet, forwardedJsonEcsSubnet, blockedSoaData, padMessage, queryHasPadding, wireToJson, RESPONSE_PADDING_BLOCK } from "./dns.js";
+import { askUpstreams, readCapped } from "./upstream.js";
 import { buildCacheKey, buildNameBlockKey, jsonQuery, putCache, cacheLifetime, staleLifetime, cacheState, cacheTimeLeft, shouldRenewCache, stripCacheBookkeeping } from "./cache.js";
 import { localAnswer, minimalAnyAnswer } from "./localzone.js";
 import { VERSION } from "./version.js";
@@ -87,21 +86,23 @@ export function buildResponse(result, profileId, isBlocked, allResponded) {
  * replies alike may have been built from another client's query, so this runs
  * on every one: DNSSEC stripping for non-DO clients (RFC 4035 Section
  * 3.1.4.1, see stripDnssecFromWire), the client's own header bits, question
- * spelling and EDNS (restampReply), NSID injection (substitute mode; nsidValue
- * is null when not needed), the client TTL policy (see clientTtlPolicy),
- * response padding for a padded query (RFC 7830) and the DNS transaction ID. A single body-read covers all wire operations; each
- * step is a no-op when it has nothing to change.
+ * spelling and EDNS (restampReply, respellJsonName), NSID injection (substitute
+ * mode; nsidValue is null when not needed), the client TTL policy (see
+ * clientTtlPolicy), response padding for a padded query (RFC 7830) and the DNS
+ * transaction ID. A single body-read covers all wire operations; each step is a
+ * no-op when it has nothing to change.
  *
  * @param {Response} response
  * @param {number} dnsId
  * @param {Uint8Array|null} clientQuery - The client's wire query (null for JSON)
+ * @param {string|null} jsonName - The name as a JSON client spells it (null for wire)
  * @param {string|null} nsidValue
  * @param {boolean} clientWantsDo
  * @param {number} queryQtype
  * @param {object} cfg
  * @returns {Promise<Response>}
  */
-async function applyClientEdns(response, dnsId, clientQuery, nsidValue, clientWantsDo, queryQtype, cfg) {
+async function applyClientEdns(response, dnsId, clientQuery, jsonName, nsidValue, clientWantsDo, queryQtype, cfg) {
   const ct = response.headers.get("content-type") || "";
   const policy = clientTtlPolicy(response.headers, clientWantsDo, cfg);
   const init = { status: response.status, headers: null };
@@ -130,6 +131,7 @@ async function applyClientEdns(response, dnsId, clientQuery, nsidValue, clientWa
 
   if (ct.includes("dns-json")) {
     let json = await response.json();
+    respellJsonName(json, jsonName);
     if (!clientWantsDo) json = stripDnssecFromJson(json, queryQtype);
     let maxAge = null;
     if (policy) {
@@ -159,14 +161,14 @@ async function applyClientEdns(response, dnsId, clientQuery, nsidValue, clientWa
 function clientTtlPolicy(headers, clientWantsDo, cfg) {
   // A local answer (local zone, minimal ANY) keeps the TTLs it was built with.
   if (headers.get("X-Local") === "true") {
-    return { cap: null, floor: 0, negMin: 0, negMinimum: false, blocked: false, emptyTtl: 0 };
+    return { cap: null, floor: 0, negMin: 0, negMinimum: false, blocked: false };
   }
   const verdict = headers.get("X-Blocked");
   if (verdict === null) return null;
   // RFC 8767 Section 4: every record of a stale answer carries STALE_TTL.
   if (headers.get("X-Stale") === "true") {
     const t = cfg.STALE_TTL;
-    return { cap: t, floor: t, negMin: 0, negMinimum: false, blocked: verdict === "true", emptyTtl: t };
+    return { cap: t, floor: t, negMin: 0, negMinimum: false, blocked: verdict === "true" };
   }
   const cap = cacheTimeLeft(headers);
   if (verdict === "true") {
@@ -176,7 +178,7 @@ function clientTtlPolicy(headers, clientWantsDo, cfg) {
     // egress: served as stored, that would be TTL=0 for up to a day.
     const blockedTtl = Math.max(0, Math.floor(cfg.CLIENT_BLOCKED_CACHE_TTL_SECONDS) || 0);
     const floor = cap === null ? blockedTtl : Math.min(blockedTtl, cap);
-    return { cap, floor, negMin: floor, negMinimum: false, blocked: true, emptyTtl: blockedTtl };
+    return { cap, floor, negMin: floor, negMinimum: false, blocked: true };
   }
   return {
     cap,
@@ -184,7 +186,6 @@ function clientTtlPolicy(headers, clientWantsDo, cfg) {
     negMin: cfg.MIN_NEGATIVE_TTL,
     negMinimum: !clientWantsDo,
     blocked: false,
-    emptyTtl: cfg.MIN_CACHE_TTL_FLOOR,
   };
 }
 
@@ -207,7 +208,7 @@ function httpMaxAge(policy, shaped, rcode) {
   if (!policy.blocked && rcode !== 0 && rcode !== 3) return null;
   const { minTtl, soaMinimum } = shaped;
   if (minTtl !== null) return soaMinimum === null ? minTtl : Math.min(minTtl, soaMinimum);
-  const ttl = Math.max(0, Math.floor(policy.emptyTtl || 0));
+  const ttl = Math.max(0, Math.floor(policy.floor || 0));
   return policy.cap === null ? ttl : Math.min(ttl, policy.cap);
 }
 
@@ -289,11 +290,9 @@ function headerText(text) {
   return /[^\x20-\x7e]/.test(text) ? encodeURIComponent(text) : text;
 }
 
-// The JSON Question of a JSON request: the name as jsonQuery reads it, which
-// is the name the upstreams were asked.
+// The JSON Question of a JSON request.
 function jsonQuestion(rq) {
-  const q = jsonQuery(rq.url);
-  return [{ name: q.name === "." ? "." : `${q.name}.`, type: rq.queryQtype }];
+  return [{ name: rq.jsonName, type: rq.queryQtype }];
 }
 
 /**
@@ -388,20 +387,12 @@ function localResponse(buf, rq) {
   return new Response(buf, { status: 200, headers: dohWireHeaders(extra) });
 }
 
-// The wire form of the request's question: the client's query, or for a JSON
-// client one built from its parameters.
-function requestWire(rq) {
-  if (rq.wire) return rq.wire;
-  const q = jsonQuery(rq.url);
-  return buildJsonWireQuery(q.name, rq.queryQtype, q.cd);
-}
-
 // ---------------------------------------------------------------------------
 // Upstream fan-out and outcome
 // ---------------------------------------------------------------------------
 
 // Asks every upstream concurrently: one promise per upstream, in priority
-// order. askUpstream reports failures as { ok: false } rather than rejecting;
+// order. askUpstreams reports failures as { ok: false } rather than rejecting;
 // the server queries still running when it settles go to rq.stragglers.
 function fanOut(rq) {
   const req = {
@@ -412,7 +403,7 @@ function fanOut(rq) {
     clientWantsJson: rq.isJsonGet,
     profileId: rq.profileId,
   };
-  return rq.cfg.UPSTREAMS.map((up, i) => askUpstream(i, up, req, rq.cfg, rq.stragglers));
+  return askUpstreams(rq.cfg.UPSTREAMS, req, rq.cfg, rq.stragglers);
 }
 
 // True when every upstream answered.
@@ -429,21 +420,21 @@ function hasNxdomainDisagreement(results) {
 }
 
 // The outcome of a set of upstream results:
-//   1. A block from any upstream wins (lowest index first); cacheable when
-//      every upstream answered.
+//   1. A block from any upstream wins (lowest index first), and is cacheable
+//      whatever the others did.
 //   2. Otherwise the best clean answer (see pickBestResult); cacheable when
 //      every upstream answered and they agree on NXDOMAIN.
 // A partial fan-out never caches a clean answer: a transient failure of the
 // blocking upstream would otherwise un-block the domain for every client.
 // Returns null when no upstream produced a usable answer.
 function selectOutcome(results, rq) {
-  const complete = allResponded(results);
   const blocked = results.find(r => r && r.ok && r.blocked);
   if (blocked) {
-    return { result: blocked, isBlocked: true, cacheable: complete, resp: buildBlockedResponseForClient(blocked, rq) };
+    return { result: blocked, isBlocked: true, cacheable: true, resp: buildBlockedResponseForClient(blocked, rq) };
   }
   const best = pickBestResult(results);
   if (!best) return null;
+  const complete = allResponded(results);
   return {
     result: best,
     isBlocked: false,
@@ -462,8 +453,9 @@ function selectOutcome(results, rq) {
  *
  * @param {object} rq - Request context (see handleRequest)
  * @returns {Promise<{result: object, isBlocked: boolean, cacheable: boolean, resp: Response, pending?: Promise}|null>}
- *   null when no upstream answered. An early block carries `pending`, which
- *   settles once the remaining upstreams have.
+ *   null when no upstream answered; every server query has then ended. An
+ *   early block carries `pending`, which settles once the remaining upstreams
+ *   have.
  */
 async function resolveUpstreams(rq) {
   const promises = fanOut(rq);
@@ -485,11 +477,9 @@ async function resolveUpstreams(rq) {
   const snapshot = () => arrived.map((r, i) => r || { index: i, ok: false });
 
   if (blockSeen && settled < n) {
-    return { ...selectOutcome(snapshot(), rq), cacheable: true, pending: Promise.allSettled(promises) };
+    return { ...selectOutcome(snapshot(), rq), pending: Promise.allSettled(promises) };
   }
 
-  // arrived is complete here: its handlers were attached before allSettled's.
-  await Promise.allSettled(promises);
   return selectOutcome(snapshot(), rq);
 }
 
@@ -605,19 +595,61 @@ async function updateNameBlock(cache, rq, outcome, current) {
  * instance; exported so tests can inspect and reset it.
  */
 export const STALE_RECHECK_UNTIL = new Map();
-const STALE_RECHECK_MAX = 4096;
 
-function markLookupFailed(key, cfg) {
-  if (STALE_RECHECK_UNTIL.size >= STALE_RECHECK_MAX) STALE_RECHECK_UNTIL.delete(STALE_RECHECK_UNTIL.keys().next().value);
-  STALE_RECHECK_UNTIL.set(key, Date.now() + cfg.STALE_RECHECK * 1000);
+/**
+ * When each cache key may be refreshed in the background again (epoch ms),
+ * after a refresh that did not update the cache: the upstreams failed, not all
+ * of them answered, they disagreed, or the cache write failed. Unlike
+ * STALE_RECHECK_UNTIL it says nothing about stale answers. Per worker instance;
+ * exported for tests.
+ */
+export const REFRESH_PAUSED_UNTIL = new Map();
+
+/**
+ * The lookups no upstream answered, by cache key: { until, hold }, both in ms
+ * (RFC 9520 Section 3.2). One is remembered for FAILURE_TTL, twice as long
+ * after each further failure in a row, and never longer than STALE_RECHECK.
+ * Per worker instance; exported for tests.
+ */
+export const FAILED_LOOKUPS = new Map();
+
+// Bounds each of these maps; the oldest key goes first.
+const MAX_REMEMBERED = 4096;
+
+function remember(map, key, value) {
+  map.delete(key);
+  if (map.size >= MAX_REMEMBERED) map.delete(map.keys().next().value);
+  map.set(key, value);
 }
 
-function inRecheckWindow(key) {
-  const until = STALE_RECHECK_UNTIL.get(key);
+// Whether the timer of key in map is still running.
+function running(map, key) {
+  const until = map.get(key);
   if (until === undefined) return false;
   if (Date.now() < until) return true;
-  STALE_RECHECK_UNTIL.delete(key);
+  map.delete(key);
   return false;
+}
+
+// Records that no upstream answered the lookup of key. The failure follows the
+// one before in a row unless that was forgotten more than STALE_RECHECK ago. One
+// that comes while the last is remembered is of a lookup made at the same time,
+// and changes nothing.
+function markLookupFailed(key, cfg) {
+  const now = Date.now();
+  const limit = cfg.STALE_RECHECK * 1000;
+  remember(STALE_RECHECK_UNTIL, key, now + limit);
+  const last = FAILED_LOOKUPS.get(key);
+  if (last !== undefined && now < last.until) return;
+  const inARow = last !== undefined && now < last.until + limit;
+  const hold = Math.min(inARow ? 2 * last.hold : cfg.FAILURE_TTL * 1000, limit);
+  remember(FAILED_LOOKUPS, key, { until: now + hold, hold });
+}
+
+// Whether the lookup of key failed so recently that it must not be repeated yet.
+function failedRecently(key) {
+  const last = FAILED_LOOKUPS.get(key);
+  return last !== undefined && Date.now() < last.until;
 }
 
 // The stale reply built from a cached entry: AD cleared and, for wire, the
@@ -649,19 +681,26 @@ async function staleResponse(cached) {
 // ---------------------------------------------------------------------------
 
 // Stores an outcome: its answer when cacheable (fresh for cacheLifetime, then
-// stale for staleLifetime), and the name block it makes or lifts; then waits
+// stale for staleLifetime; one with no lifetime removes the entry it replaces),
+// and the name block it makes or lifts; then waits
 // for the slower upstreams and servers (their cookies and health are still
-// learnt). The response is copied at once, so the caller may send it.
+// learnt). The response is copied at once, so the caller may send it. Resolves
+// to whether the cache entry was updated; a name block that could not be stored
+// does not count, as the entry itself was.
 function commitOutcome(cache, key, rq, outcome, nameBlock) {
   const copy = outcome.cacheable ? outcome.resp.clone() : null;
+  FAILED_LOOKUPS.delete(key.url);
   return (async () => {
+    let updated = false;
     if (copy) {
       STALE_RECHECK_UNTIL.delete(key.url);
-      await putCache(cache, key, copy, cacheLifetime(outcome.result, outcome.isBlocked, rq.cfg), staleLifetime(outcome.result, outcome.isBlocked, rq.cfg));
+      REFRESH_PAUSED_UNTIL.delete(key.url);
+      updated = await putCache(cache, key, copy, cacheLifetime(outcome.result, outcome.isBlocked, rq.cfg), staleLifetime(outcome.result, outcome.isBlocked, rq.cfg));
     }
     await updateNameBlock(cache, rq, outcome, nameBlock);
     if (outcome.pending) await outcome.pending;
     await Promise.allSettled(rq.stragglers);
+    return updated;
   })();
 }
 
@@ -682,13 +721,18 @@ function commitOutcome(cache, key, rq, outcome, nameBlock) {
 export const INFLIGHT_REFRESH = new Set();
 
 // Starts a background refresh for the given cache key unless one is already
-// running. Returns true when a refresh was started.
-function startBackgroundRefresh(ctx, key, run) {
-  if (INFLIGHT_REFRESH.has(key)) return false;
+// running or one that did not update the cache (run resolves to false) ended
+// less than STALE_RECHECK ago. Returns true when a refresh was started.
+function startBackgroundRefresh(ctx, key, cfg, run) {
+  if (INFLIGHT_REFRESH.has(key) || running(REFRESH_PAUSED_UNTIL, key)) return false;
   INFLIGHT_REFRESH.add(key);
   ctx.waitUntil((async () => {
-    try { await run(); } catch { /* best-effort */ }
-    finally { INFLIGHT_REFRESH.delete(key); }
+    let updated = false;
+    try { updated = await run(); } catch { /* best-effort */ }
+    finally {
+      if (!updated) remember(REFRESH_PAUSED_UNTIL, key, Date.now() + cfg.STALE_RECHECK * 1000);
+      INFLIGHT_REFRESH.delete(key);
+    }
   })());
   return true;
 }
@@ -697,12 +741,16 @@ function startBackgroundRefresh(ctx, key, run) {
 // the same rules as a cache miss, early blocks and name blocks included:
 // without that a newly blocked domain would never be refreshed into the cache.
 // Called via ctx.waitUntil() after a cached response nearing its end has
-// already been returned to the client.
+// already been returned to the client. Resolves to whether the cache was
+// updated.
 async function backgroundRefreshCache(cache, cacheKeyReq, rq) {
   const outcome = await resolveUpstreams(rq);
+  if (!outcome) {
+    markLookupFailed(cacheKeyReq.url, rq.cfg);
+    return false;
+  }
   // A fresh read: the block may have changed since the request read it.
-  if (outcome) await commitOutcome(cache, cacheKeyReq, rq, outcome, await readNameBlock(cache, rq.nameKey));
-  else await Promise.allSettled(rq.stragglers);
+  return commitOutcome(cache, cacheKeyReq, rq, outcome, await readNameBlock(cache, rq.nameKey));
 }
 
 // ---------------------------------------------------------------------------
@@ -781,6 +829,8 @@ export async function handleRequest(request, env, ctx) {
   // Numeric DNS type of the first question: the DNSSEC strip exception keeps
   // this type in Answer even for non-DO clients (e.g. ?type=RRSIG).
   let queryQtype = 1; // default A
+  let jsonName = null; // the name as a JSON client spells it
+  let jsonWire = null; // a JSON client's query in wire form
 
   if (isJsonGet) {
     // JSON DoH has no wire header: ?do= and ?cd= stand in for the DO and CD
@@ -788,29 +838,29 @@ export async function handleRequest(request, env, ctx) {
     const q = jsonQuery(url);
     clientWantsDo = q.do;
     clientCd = q.cd;
+    jsonName = q.shown;
     queryQtype = jsonQtype(q.type);
     // Upstreams are asked over wire format, so a name or type with no wire
     // form cannot be asked at all.
-    if (queryQtype === null || !buildJsonWireQuery(q.name, queryQtype, false)) {
+    if (queryQtype !== null) jsonWire = buildJsonWireQuery(q.name, queryQtype, q.cd);
+    if (!jsonWire) {
       return errorResponse(400,
         JSON.stringify({ error: "Invalid DoH request. ?name= must be a valid domain name and ?type= a DNS type (name, number or TYPEnnn)." }),
         { "Content-Type": "application/json" });
     }
   } else {
     let wire;
-    if (isWirePost) {
-      wire = new Uint8Array(await request.arrayBuffer());
-      if (wire.length > cfg.MAX_DNS_MESSAGE_SIZE) return errorResponse(413, "Content Too Large.");
-    } else {
-      try {
-        // Same size gate as POST, applied before the output buffer is allocated.
-        wire = base64urlToBytes(url.searchParams.get("dns") || "", cfg.MAX_DNS_MESSAGE_SIZE);
-      } catch (e) {
-        if (e instanceof RangeError) return errorResponse(413, "Content Too Large.");
-        // RFC 8484 Section 6: the ?dns= value is base64url without padding;
-        // a complete padding is tolerated (see base64urlToBytes).
-        return errorResponse(400, "Bad Request. Invalid base64url encoding in ?dns= parameter.");
-      }
+    try {
+      // Both stop at the size limit, before a larger message is buffered.
+      wire = isWirePost
+        ? await readCapped(request, cfg.MAX_DNS_MESSAGE_SIZE)
+        : base64urlToBytes(url.searchParams.get("dns") || "", cfg.MAX_DNS_MESSAGE_SIZE);
+    } catch (e) {
+      if (e instanceof RangeError) return errorResponse(413, "Content Too Large.");
+      if (isWirePost) throw e;
+      // RFC 8484 Section 6: the ?dns= value is base64url without padding;
+      // a complete padding is tolerated (see base64urlToBytes).
+      return errorResponse(400, "Bad Request. Invalid base64url encoding in ?dns= parameter.");
     }
     // A valid DNS message requires at least a 12-byte header; a shorter one is
     // always malformed and would only draw HTTP 4xx/5xx errors from upstreams.
@@ -824,8 +874,7 @@ export async function handleRequest(request, env, ctx) {
     // messages must never carry one client's transaction ID; applyClientEdns
     // restores the original ID on the direct reply.
     wire[0] = 0; wire[1] = 0;
-    const opt = parseOpt(wire);
-    clientWantsDo = !!opt && opt.doBit;
+    clientWantsDo = hasDoBit(wire);
     queryQtype = extractQueryNameType(wire)?.qtype ?? 1;
     if (isWirePost) bodyBytes = wire; else wireGetQueryBytes = wire;
     if (cfg.DEBUG) {
@@ -835,6 +884,8 @@ export async function handleRequest(request, env, ctx) {
   }
 
   const clientWire = bodyBytes || wireGetQueryBytes;
+  // The query in wire form, whichever way the client asked it.
+  const query = clientWire || jsonWire;
 
   // A query claiming more records than any real query carries is refused
   // before anything else reads it, with no OPT record in the reply.
@@ -852,16 +903,16 @@ export async function handleRequest(request, env, ctx) {
   const nsidValue = cfg.PRIVACY_NSID_MODE === "substitute" && hasNsidRequest(clientWire)
     ? cfg.PRIVACY_NSID_VALUE
     : null;
-  const reply = (resp, nsid = nsidValue) => applyClientEdns(resp, clientDnsId, clientWire, nsid, clientWantsDo, queryQtype, cfg);
+  const reply = (resp) => applyClientEdns(resp, clientDnsId, clientWire, jsonName, nsidValue, clientWantsDo, queryQtype, cfg);
 
-  // Locally generated wire error for this query (never cached; no NSID),
+  // Locally generated wire error for this query (never cached),
   // fitted to the client like any reply: a query with an OPT record in its
   // additional section gets one back, FORMERR included (RFC 6891 Sections
   // 6.1.1 and 7), with its DO bit (RFC 3225 Section 3) and, when it asked,
   // padding (RFC 7830 Section 4). An OPT record that cannot be read at all
   // (cut short) gets none: there is no DO bit to copy.
   const wireError = (rcode) =>
-    reply(dnsErrorResponse(buildErrorResponse(clientWire, rcode), dohWireHeaders, profileId), null);
+    reply(dnsErrorResponse(buildErrorResponse(clientWire, rcode), dohWireHeaders, profileId));
 
   // Queries the proxy does not forward are answered before the cache: they
   // never reach an upstream, so there is nothing to look up or store.
@@ -887,13 +938,14 @@ export async function handleRequest(request, env, ctx) {
     wireGetBytes: wireGetQueryBytes,
     wire: clientWire,
     isJsonGet,
+    jsonName,
     clientCd,
     queryQtype,
     profileId,
     cfg,
     // The key of the name's block (BLOCK_ALL_TYPES), or null.
     nameKey: cfg.BLOCK_ALL_TYPES && cfg.WORKER_BLOCKED_CACHE_TTL_SECONDS > 0
-      ? buildNameBlockKey(profileId, url, clientWire, ecsSubnet)
+      ? buildNameBlockKey(profileId, query, ecsSubnet)
       : null,
     // Server queries still running when their upstream settled.
     stragglers: [],
@@ -902,7 +954,7 @@ export async function handleRequest(request, env, ctx) {
   // Special-use and locally served names are answered here, before the
   // cache, and never reach an upstream.
   if (cfg.LOCAL_ZONES_ENABLED) {
-    const local = localAnswer(requestWire(rq), cfg.LOCAL_ZONE_SET);
+    const local = localAnswer(query, cfg.LOCAL_ZONE_SET);
     if (local) {
       if (cfg.DEBUG) console.log(`[DoH] Local zone answer rcode=${local[3] & 0x0f} profileId=${profileId}`);
       return reply(localResponse(local, rq));
@@ -920,7 +972,7 @@ export async function handleRequest(request, env, ctx) {
   if (cfg.ANY_QUERIES === "minimal" && queryQtype === 255) {
     const nameBlock = await nameBlockOf();
     if (nameBlock) return reply(nameBlockedResponse(nameBlock, rq));
-    const any = minimalAnyAnswer(requestWire(rq), cfg.ANY_TTL);
+    const any = minimalAnyAnswer(query, cfg.ANY_TTL);
     if (any) {
       if (cfg.DEBUG) console.log(`[DoH] Minimal ANY answer (RFC 8482) profileId=${profileId}`);
       return reply(localResponse(any, rq));
@@ -928,7 +980,8 @@ export async function handleRequest(request, env, ctx) {
   }
 
   const cacheKey = await buildCacheKey(profileId, url, bodyBytes, wireGetQueryBytes, ecsSubnet);
-  const [cached, nameBlock] = await Promise.all([cache.match(cacheKey), nameBlockOf()]);
+  // A failed cache read counts as a miss.
+  const [cached, nameBlock] = await Promise.all([cache.match(cacheKey).catch(() => undefined), nameBlockOf()]);
 
   // A block of the name from a lookup of another record type comes before this
   // type's own entry, which it is newer than: an answer to that type's lookup
@@ -943,8 +996,8 @@ export async function handleRequest(request, env, ctx) {
     if (cfg.DEBUG) console.log(`[DoH] Cache HIT  profileId=${profileId}`);
     // Refresh in the background when the remaining TTL is low.
     if (cfg.CACHE_RENEW_PERCENT > 0 && shouldRenewCache(cached, cfg)) {
-      const started = startBackgroundRefresh(ctx, cacheKey.url, () => backgroundRefreshCache(cache, cacheKey, rq));
-      if (cfg.DEBUG) console.log(`[DoH] Cache renew ${started ? "triggered" : "skipped (already in flight)"}  profileId=${profileId}`);
+      const started = startBackgroundRefresh(ctx, cacheKey.url, cfg, () => backgroundRefreshCache(cache, cacheKey, rq));
+      if (cfg.DEBUG) console.log(`[DoH] Cache renew ${started ? "triggered" : "skipped (already in flight, or one just failed)"}  profileId=${profileId}`);
     }
     return reply(cached);
   }
@@ -953,9 +1006,22 @@ export async function handleRequest(request, env, ctx) {
   // RD (RFC 8767 Section 5).
   const rd = isJsonGet || !!(clientWire[2] & 0x01);
   const stale = state === "stale" && rd ? cached : null;
-  if (stale && inRecheckWindow(cacheKey.url)) {
+  if (stale && running(STALE_RECHECK_UNTIL, cacheKey.url)) {
     if (cfg.DEBUG) console.log(`[DoH] Stale answer (recent failure)  profileId=${profileId}`);
     return reply(await staleResponse(stale));
+  }
+
+  // SERVFAIL, built from the original query. It leaves through reply(), like
+  // every other answer, so the diagnostic headers are dropped unless DEBUG is
+  // on.
+  const servfail = () => {
+    if (!isJsonGet) return wireError(2);
+    const json = { Status: 2, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: jsonQuestion(rq) };
+    return reply(dnsErrorResponse(JSON.stringify(json), dohJsonHeaders, profileId));
+  };
+  if (failedRecently(cacheKey.url)) {
+    if (cfg.DEBUG) console.log(`[DoH] SERVFAIL (recent failure)  profileId=${profileId}`);
+    return servfail();
   }
   if (cfg.DEBUG) console.log(`[DoH] Cache ${stale ? "STALE" : "MISS"} - querying ${cfg.UPSTREAM_COUNT} upstreams`);
 
@@ -972,7 +1038,6 @@ export async function handleRequest(request, env, ctx) {
       ctx.waitUntil(lookup.then(o => {
         if (o) return commitOutcome(cache, cacheKey, rq, o, nameBlock);
         markLookupFailed(cacheKey.url, cfg);
-        return Promise.allSettled(rq.stragglers);
       }).catch(() => {}));
       return reply(await staleResponse(stale));
     }
@@ -990,27 +1055,12 @@ export async function handleRequest(request, env, ctx) {
     return reply(outcome.resp);
   }
 
-  // Let the slower servers finish (their health and cookies are still learnt).
-  ctx.waitUntil(Promise.allSettled(rq.stragglers));
-
-  // No upstream answered: the stale answer when there is one.
+  // No upstream answered: the stale answer when there is one, else SERVFAIL.
+  markLookupFailed(cacheKey.url, cfg);
   if (stale) {
     if (cfg.DEBUG) console.log(`[DoH] Stale answer (upstreams failed)  profileId=${profileId}`);
-    markLookupFailed(cacheKey.url, cfg);
     return reply(await staleResponse(stale));
   }
-
-  // Else SERVFAIL, built from the original query. It leaves through reply(),
-  // like every other answer, so the diagnostic headers are dropped unless
-  // DEBUG is on.
   if (cfg.DEBUG) console.log(`[DoH] All ${cfg.UPSTREAM_COUNT} upstreams failed profileId=${profileId}`);
-
-  if (isJsonGet) {
-    const qname = url.searchParams.get("name") || ".";
-    const errorJson = { Status: 2, TC: false, RD: true, RA: true, AD: false, CD: clientCd, Question: [{ name: qname, type: queryQtype }] };
-    return reply(dnsErrorResponse(JSON.stringify(errorJson), dohJsonHeaders, profileId), null);
-  }
-
-  // Wire DoH (POST or GET): built from the original query bytes.
-  return wireError(2);
+  return servfail();
 }

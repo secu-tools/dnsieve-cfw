@@ -7,7 +7,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { getConfig } from "../../src/config.js";
-import { askUpstream, orderServers, rankServers, ServerHealth, UPSTREAM_HEALTH } from "../../src/upstream.js";
+import { askUpstreams, orderServers, rankServers, ServerHealth, UPSTREAM_HEALTH } from "../../src/upstream.js";
 import { buildDnsQuery } from "../../src/dns.js";
 import { setSocketConnect } from "../../src/dot.js";
 import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
@@ -61,7 +61,7 @@ function routes(table) {
 // Runs one lookup and waits for every server query it started.
 async function lookup(up, cfg) {
   const stragglers = [];
-  const res = await askUpstream(0, up, request(), cfg, stragglers);
+  const res = await askUpstreams([up], request(), cfg, stragglers)[0];
   await Promise.allSettled(stragglers);
   return res;
 }
@@ -90,6 +90,17 @@ describe("ServerHealth", () => {
     expect(h.take(5000)).toEqual({ usable: false, trial: false });
     h.release();
     expect(h.take(5000)).toEqual({ usable: true, trial: true });
+  });
+
+  it("lets another query try the server when a trial never reports back", () => {
+    // The runtime cancels a trial query with the request of a client that
+    // disconnected, so neither answered(), failed() nor release() follows.
+    const h = new ServerHealth();
+    h.failed(0); h.failed(0);
+    expect(h.take(5000)).toEqual({ usable: true, trial: true });
+    h.started(5010);
+    expect(h.take(35009)).toEqual({ usable: false, trial: false });
+    expect(h.take(35010)).toEqual({ usable: true, trial: true });
   });
 
   it("doubles the cooldown with each further failure, up to 5 minutes", () => {
@@ -226,7 +237,7 @@ describe("rankServers (adaptive)", () => {
   });
 });
 
-describe("askUpstream strategies", () => {
+describe("askUpstreams strategies", () => {
   it("fastest asks every server at once and takes the first usable answer", async () => {
     const { cfg, up } = group("fastest", ["a", "b"]);
     globalThis.fetch = routes({ a: { delay: 60 }, b: {} });
@@ -362,12 +373,28 @@ describe("askUpstream strategies", () => {
     const { cfg, up } = group("failover", ["a", "b"], { UPSTREAM_TIMEOUT_MS: "400" });
     globalThis.fetch = routes({ a: { hang: true } });
     const started = Date.now();
-    const res = await askUpstream(0, up, request(), cfg, []);
+    const res = await askUpstreams([up], request(), cfg, [])[0];
     const took = Date.now() - started;
     expect(host(res)).toBe("b");
     // No sample yet.
     expect(took).toBeGreaterThanOrEqual(150);
     expect(took).toBeLessThan(400);
+  });
+
+  it("adaptive waits as long as its best server warrants, wherever it is listed", async () => {
+    const { cfg, up } = group("adaptive", ["a", "b"], { UPSTREAM_TIMEOUT_MS: "4000" });
+    const slow = new ServerHealth(); slow.answered(3000); slow.rate(3000, true);
+    const best = new ServerHealth();
+    for (let i = 0; i < 20; i++) { best.answered(5); best.rate(5, true); }
+    UPSTREAM_HEALTH.set(up.servers[0].key, slow);
+    UPSTREAM_HEALTH.set(up.servers[1].key, best);
+    expect(slow.hedgeAfter(2000)).toBeGreaterThan(1500);
+    globalThis.fetch = routes({ b: { hang: true } });
+    const started = Date.now();
+    const res = await askUpstreams([up], request(), cfg, [])[0];
+    expect(globalThis.fetch.asked).toEqual(["b", "a"]);
+    expect(host(res)).toBe("a");
+    expect(Date.now() - started).toBeLessThan(1500);
   });
 
   it("asks every server when all are down", async () => {
@@ -388,14 +415,14 @@ describe("askUpstream strategies", () => {
     UPSTREAM_HEALTH.set(up.servers[1].key, h);
     globalThis.fetch = routes({});
     expect(host(await lookup(up, cfg))).toBe("a");
-    expect(h.trial).toBe(false);
+    expect(h.trialUntil).toBe(0);
   });
 
   it("hands queries still running to the caller as stragglers", async () => {
     const { cfg, up } = group("fastest", ["a", "b"]);
     globalThis.fetch = routes({ a: { delay: 50 } });
     const stragglers = [];
-    const res = await askUpstream(0, up, request(), cfg, stragglers);
+    const res = await askUpstreams([up], request(), cfg, stragglers)[0];
     expect(host(res)).toBe("b");
     expect(stragglers).toHaveLength(2);
     await Promise.allSettled(stragglers);
@@ -461,5 +488,69 @@ describe("a group mixing DoH and DoT", () => {
     const dotKey = up.servers[1].key;
     expect(UPSTREAM_HEALTH.get(dotKey).fails).toBe(2);
     expect(orderServers(up, Date.now()).ready).toBe(1);
+  });
+});
+
+describe("several upstreams", () => {
+  // The hosts a lookup of the given groups asks first.
+  function askedFirst(groups, prepare = () => {}) {
+    const cfg = getConfig({
+      UPSTREAM_SERVERS: JSON.stringify(groups.map(([strategy, ...hosts]) => (
+        hosts.length > 1 ? { strategy, servers: hosts.map(A) } : { address: A(hosts[0]) }))),
+    });
+    expect(cfg.CONFIG_ERRORS).toEqual([]);
+    prepare(cfg.UPSTREAMS);
+    globalThis.fetch = routes({});
+    const stragglers = [];
+    const results = askUpstreams(cfg.UPSTREAMS, request(), cfg, stragglers);
+    const asked = [...globalThis.fetch.asked];
+    return Promise.allSettled([...results, ...stragglers]).then(() => asked);
+  }
+
+  it("asks fastest groups and a single server", async () => {
+    expect(await askedFirst([["fastest", "a1", "a2", "a3"], ["", "b1"], ["fastest", "c1", "c2"]]))
+      .toEqual(["a1", "b1", "c1", "a2", "c2", "a3"]);
+  });
+
+  it("asks groups of different strategies", async () => {
+    expect(await askedFirst([["fastest", "a1", "a2"], ["failover", "b1", "b2"], ["adaptive", "c1", "c2"]]))
+      .toEqual(["a1", "b1", "c1", "a2", "c2"]);
+  });
+
+  it("skips a server that is down", async () => {
+    const down = ([up]) => {
+      const h = new ServerHealth();
+      h.failed(Date.now()); h.failed(Date.now());
+      UPSTREAM_HEALTH.set(up.servers[0].key, h);
+    };
+    expect(await askedFirst([["fastest", "a1", "a2", "a3"], ["fastest", "b1", "b2"]], down))
+      .toEqual(["a2", "b1", "a3", "b2"]);
+  });
+
+  it("answers when one upstream is silent", async () => {
+    const hosts = (g) => [1, 2, 3, 4, 5, 6].map(k => `${g}${k}`);
+    let free = 6;
+    const waiting = [];
+    globalThis.fetch = vi.fn(async (url, init) => {
+      const aborted = new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+      if (free > 0) free--;
+      else await Promise.race([new Promise(r => waiting.push(r)), aborted]);
+      try {
+        await (new URL(url).hostname.startsWith("silent") ? aborted : Promise.race([sleep(20), aborted]));
+        return wireReplyResponse(ANSWER, sentQuery(url, init));
+      } finally {
+        const next = waiting.shift();
+        if (next) next(); else free++;
+      }
+    });
+    const cfg = getConfig({
+      UPSTREAM_SERVERS: JSON.stringify(["silent", "good"].map(g => ({ strategy: "fastest", servers: hosts(g).map(A) }))),
+      UPSTREAM_TIMEOUT_MS: "300",
+    });
+    const stragglers = [];
+    const [silent, good] = await Promise.all(askUpstreams(cfg.UPSTREAMS, request(), cfg, stragglers));
+    await Promise.allSettled(stragglers);
+    expect(silent.ok).toBe(false);
+    expect(good.ok).toBe(true);
   });
 });

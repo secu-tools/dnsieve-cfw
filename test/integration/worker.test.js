@@ -1023,7 +1023,7 @@ describe("All-fail SERVFAIL response structure", () => {
     const body = await response.json();
     expect(body.Status).toBe(2); // SERVFAIL
     expect(Array.isArray(body.Question)).toBe(true);
-    expect(body.Question[0].name).toBe("fail.example");
+    expect(body.Question[0].name).toBe("fail.example.");
     expect(response.headers.get("x-profile-id")).toBe("aabbcc");
   });
 });

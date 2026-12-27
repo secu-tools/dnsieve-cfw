@@ -16,6 +16,7 @@ import {
   wireToJson,
   processEdnsOutgoing,
   processEdnsIncoming,
+  replyCookieMatches,
   hasDnssecData,
   hasDnssecDataJson,
   sameQuestion,
@@ -26,11 +27,12 @@ import {
   buildJsonWireQuery,
   jsonQtype,
   synthesizeDname,
+  settleTtls,
 } from "./dns.js";
 import { inspectWireResponse } from "./signals.js";
 import { jsonQuery } from "./cache.js";
 import { scrubWire } from "./scrub.js";
-import { dotExchange } from "./dot.js";
+import { concat, dotExchange } from "./dot.js";
 import {
   UPSTREAM_TIMEOUT_MS,
   DEBUG,
@@ -84,39 +86,40 @@ function updateServerCookie(key, serverBytes) {
 
 const DNS_HEADER_SIZE = 12;
 
-// Reads a response body, refusing anything larger than maxBytes.
-//
-// MAX_DNS_MESSAGE_SIZE guards client input; upstream bodies were unbounded, so
-// a broken or hostile upstream could have the isolate buffer an arbitrarily
-// large body -- and every copy made while parsing it -- against the 128 MB
-// isolate limit shared with other in-flight requests. The body is streamed and
-// the read abandoned as soon as it passes the cap, so a body without a
-// Content-Length (chunked) is bounded too, not only one that declares its size.
-async function readCapped(resp, maxBytes) {
-  const declared = Number(resp.headers.get("content-length"));
+/**
+ * Reads the body of a client request or an upstream response, throwing a
+ * RangeError for one larger than maxBytes.
+ *
+ * Read whole, a body of any size would be buffered against the 128 MB isolate
+ * limit shared with other in-flight requests. The body is streamed and the
+ * read abandoned as soon as it passes the cap, so a body without a
+ * Content-Length (chunked) is bounded too, not only one that declares its size.
+ *
+ * @param {Request|Response} message
+ * @param {number} maxBytes
+ * @returns {Promise<Uint8Array>}
+ */
+export async function readCapped(message, maxBytes) {
+  const declared = Number(message.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new RangeError("upstream response too large");
+    throw new RangeError("message too large");
   }
   const chunks = [];
   let total = 0;
-  if (resp.body) {
-    const reader = resp.body.getReader();
+  if (message.body) {
+    const reader = message.body.getReader();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
         reader.cancel().catch(() => {});
-        throw new RangeError("upstream response too large");
+        throw new RangeError("message too large");
       }
       chunks.push(value);
     }
   }
-  if (chunks.length === 1) return chunks[0];
-  const out = new Uint8Array(total);
-  let w = 0;
-  for (const c of chunks) { out.set(c, w); w += c.byteLength; }
-  return out;
+  return concat(chunks, total);
 }
 
 // The wire query the client asked, before the worker's header and EDNS policy:
@@ -178,7 +181,17 @@ async function dohExchange(address, outgoing, req, signal, maxMessage, log) {
   }
   // The timeout stays armed across the body read: headers can arrive promptly
   // and the body then stall forever, which would hang the lookup.
-  return readCapped(resp, maxMessage);
+  const body = await readCapped(resp, maxMessage);
+  const age = httpAge(resp.headers);
+  return age > 0 ? settleTtls(body, age) : body;
+}
+
+// The seconds an HTTP cache has held a response, from its Age header: 0
+// without one or when it is not a number (RFC 9111 Section 5.1, by which the
+// first of several values counts).
+function httpAge(headers) {
+  const first = (headers.get("age") || "").split(",")[0].trim();
+  return /^[0-9]+$/.test(first) ? Math.min(Number(first), 0x7fffffff) : 0;
 }
 
 /**
@@ -195,8 +208,8 @@ async function dohExchange(address, outgoing, req, signal, maxMessage, log) {
  */
 export async function queryServer(index, upstream, server, req, cfg, opts = {}) {
   const health = opts.track ? healthOf(server) : null;
-  if (health) health.started();
   const started = Date.now();
+  if (health) health.started(started);
   const res = await exchangeWithServer(index, upstream, server, req, cfg, opts.deadline);
   if (health) {
     const elapsed = Date.now() - started;
@@ -222,10 +235,9 @@ async function exchangeWithServer(index, upstream, server, req, cfg, deadlineOpt
   const resolve = (t) => (req.profileId == null ? t : buildUpstreamUrl(t, req.profileId));
   // The address queried: a DoH URL, or a DoT host:port (port 853 added when
   // none was configured, an IPv6 address in brackets), as dnsieve shows it.
-  const dotHost = server.protocol === "dot" ? resolve(server.host) : "";
-  const address = server.protocol === "dot"
-    ? `${dotHost.includes(":") ? `[${dotHost}]` : dotHost}:${server.port}`
-    : resolve(server.address);
+  let dotHost = server.protocol === "dot" ? resolve(server.host) : "";
+  if (dotHost.includes(":")) dotHost = `[${dotHost}]`;
+  const address = server.protocol === "dot" ? `${dotHost}:${server.port}` : resolve(server.address);
   const cookieKey = server.protocol === "dot" ? `dot ${address}` : address;
   // What a blocked reply names as {source} (BLOCKING_EDE_TEXT): the upstream's
   // name, else the server's address. Name an upstream whose address holds a
@@ -277,6 +289,17 @@ async function exchangeWithServer(index, upstream, server, req, cfg, deadlineOpt
       return { ...base, ok: false, replied: false };
     }
     rawFull[0] = 0; rawFull[1] = 0; // Zero DNS ID (RFC 8484 Section 4.1)
+    // A reply must answer the question that was sent (RFC 5452 Section 9.1).
+    if (!sameQuestion(query, rawFull)) {
+      log("reply does not answer the question");
+      return { ...base, ok: false, replied: false };
+    }
+    // One with another client cookie must be discarded (RFC 7873 Section 5.3).
+    if (cookieBytes && !replyCookieMatches(rawFull, cookieBytes)) {
+      log("reply cookie does not match the query");
+      return { ...base, ok: false, replied: false };
+    }
+    settleTtls(rawFull);
     // Strip/filter EDNS OPT from the reply: removes server cookies, upstream
     // NSID data, and other upstream-specific options before caching or
     // returning. Runs before the failure checks so a BADCOOKIE reply still
@@ -286,12 +309,6 @@ async function exchangeWithServer(index, upstream, server, req, cfg, deadlineOpt
           if (cookiesMode === "reoriginate") updateServerCookie(cookieKey, serverCookieBytes);
         })
       : rawFull;
-    // A reply must answer the question that was sent (RFC 5452 Section 9.1).
-    const matches = sameQuestion(query, filtered);
-    if (!matches) {
-      log("reply does not answer the question");
-      return { ...base, ok: false, replied: false };
-    }
     const verdict = inspectWireResponse(filtered, signals);
     if (debug(cfg)) {
       const f = (filtered[2] << 8) | filtered[3];
@@ -304,6 +321,7 @@ async function exchangeWithServer(index, upstream, server, req, cfg, deadlineOpt
     // Then the records that do not belong to the question are removed.
     const synthesized = synthesizeDname(filtered);
     const raw = scrub ? scrubWire(synthesized) : synthesized;
+    raw[3] |= 0x80; // RA=1: clients get recursion from the worker (RFC 1035 Section 4.1.1)
 
     if (req.clientWantsJson) {
       const json = wireToJson(raw);
@@ -351,6 +369,10 @@ const FAIL_THRESHOLD = 2;
 const MIN_COOLDOWN_MS = 5000;
 // Bound on the cooldown of a server that keeps failing.
 const MAX_COOLDOWN_MS = 300000;
+// How long a trial query holds its server. Every query ends sooner, unless the
+// runtime cancels it with its request (the client disconnected): then nothing
+// reports how it went, and the server must not wait for it forever.
+const TRIAL_MAX_MS = 30000;
 // Used for a server with no reply yet.
 const INITIAL_RTO_MS = 1000;
 // Shortest wait before the next server is asked too.
@@ -369,8 +391,9 @@ export class ServerHealth {
     this.sampled = false;
     this.fails = 0;
     this.downUntil = 0;
-    // Set while a query tests a server whose cooldown ended.
-    this.trial = false;
+    // How long the query testing a server whose cooldown ended holds it; 0 when
+    // there is none.
+    this.trialUntil = 0;
     // What adaptive orders servers by, once rated.
     this.score = 0;
     this.rated = false;
@@ -381,17 +404,19 @@ export class ServerHealth {
   // the trial and must ask the server or give the trial back with release().
   take(now) {
     if (this.fails < FAIL_THRESHOLD) return { usable: true, trial: false };
-    if (this.trial || now < this.downUntil) return { usable: false, trial: false };
-    this.trial = true;
+    if (now < this.trialUntil || now < this.downUntil) return { usable: false, trial: false };
+    this.startTrial(now);
     return { usable: true, trial: true };
   }
 
-  // Gives back a trial taken with take() and not used.
-  release() { this.trial = false; }
+  startTrial(now) { this.trialUntil = now + TRIAL_MAX_MS; }
 
-  // A query is sent to the server; for a server that is down this is its
-  // trial query.
-  started() { if (this.fails >= FAIL_THRESHOLD) this.trial = true; }
+  // Gives back a trial taken with take() and not used.
+  release() { this.trialUntil = 0; }
+
+  // A query is sent to the server at now; for a server that is down this is
+  // its trial query.
+  started(now) { if (this.fails >= FAIL_THRESHOLD) this.startTrial(now); }
 
   // A reply after rtt ms.
   answered(rtt) {
@@ -404,7 +429,7 @@ export class ServerHealth {
       this.srtt = (7 * this.srtt + rtt) / 8;
     }
     this.fails = 0;
-    this.trial = false;
+    this.trialUntil = 0;
     this.downUntil = 0;
   }
 
@@ -431,7 +456,7 @@ export class ServerHealth {
   failed(now) {
     if (this.rated) this.penalize();
     this.fails++;
-    this.trial = false;
+    this.trialUntil = 0;
     if (this.fails >= FAIL_THRESHOLD) this.downUntil = now + cooldown(this.fails);
   }
 
@@ -556,32 +581,46 @@ export function rankServers(upstream, order, ready, trials) {
 }
 
 /**
- * Ask upstream index on its servers, as its strategy says, and return the
- * upstream's result: the first usable reply, or else a failure once every
- * query has ended. Queries still running when it returns are added to
- * stragglers, for the caller to keep alive.
+ * Ask every upstream on its servers, as its strategy says.
  *
- * @param {number} index
- * @param {object} upstream - Compiled upstream
+ * @param {object[]} upstreams - Compiled upstreams, in priority order
  * @param {object} req - See queryServer
  * @param {object} cfg
- * @param {Promise[]} [stragglers]
- * @returns {Promise<object>}
+ * @param {Promise[]} [stragglers] - Gets the queries still running when an
+ *   upstream's result is known, for the caller to keep alive
+ * @returns {Promise<object>[]} One result per upstream: the first usable reply,
+ *   or else a failure once every query has ended
  */
-export function askUpstream(index, upstream, req, cfg, stragglers = []) {
-  if (upstream.servers.length === 1) return queryServer(index, upstream, upstream.servers[0], req, cfg);
+export function askUpstreams(upstreams, req, cfg, stragglers = []) {
+  const lookups = upstreams.map((up, i) => newLookup(i, up, req, cfg, stragglers));
+  // Send in turns, one query per upstream each: a Worker request can have only
+  // six connections waiting for a reply, and the rest queue, so one upstream's
+  // silent servers must not take every connection.
+  const most = Math.max(0, ...lookups.map(l => l.batch));
+  for (let k = 0; k < most; k++) {
+    for (const l of lookups) if (k < l.batch) l.send();
+  }
+  return lookups.map(l => l.result);
+}
+
+// Plans the lookup of upstream index. Nothing is sent yet: the caller must call
+// send() batch times, once for each of the first queries. result is a promise
+// of the upstream's result.
+function newLookup(index, upstream, req, cfg, stragglers) {
+  const { promise: result, resolve } = Promise.withResolvers();
+  if (upstream.servers.length === 1) {
+    return { batch: 1, send: () => resolve(queryServer(index, upstream, upstream.servers[0], req, cfg)), result };
+  }
 
   const timeout = cfg ? cfg.UPSTREAM_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS;
   const start = Date.now();
   const deadline = start + timeout;
   const { order, ready, trials } = orderServers(upstream, start);
   const fastest = upstream.strategy === STRATEGY_FASTEST;
-  let compare = 0;
   let batch = 1;
   let first = 0;
   if (upstream.strategy === STRATEGY_ADAPTIVE) {
-    compare = rankServers(upstream, order, ready, trials);
-    batch += compare;
+    batch += rankServers(upstream, order, ready, trials);
   }
   if (fastest) {
     // Every usable server at once; with none usable, every server.
@@ -589,58 +628,58 @@ export function askUpstream(index, upstream, req, cfg, stragglers = []) {
     first = batch - 1;
   }
 
-  return new Promise(resolve => {
-    let launched = 0;
-    let pending = 0;
-    let fallback = null;
-    let hedgeTimer = null;
-    let done = false;
+  let launched = 0;
+  let pending = 0;
+  let fallback = null;
+  let hedgeTimer = null;
+  let done = false;
 
-    const finish = (res) => {
-      done = true;
-      clearTimeout(hedgeTimer);
-      // Give back the trials of the servers this lookup did not ask.
-      for (const s of order.slice(launched)) if (trials.includes(s)) healthOf(s).release();
-      resolve(res);
-    };
-    const more = () => launched < order.length && Date.now() < deadline;
-    const launch = () => {
-      const k = launched++;
-      pending++;
-      const p = queryServer(index, upstream, order[k], req, cfg, { deadline, track: true }).then(res => onFinish(k, res));
-      stragglers.push(p);
-    };
-    const armHedge = (s) => {
-      clearTimeout(hedgeTimer);
-      hedgeTimer = null;
-      if (launched === order.length) return;
-      hedgeTimer = setTimeout(onHedge, healthOf(s).hedgeAfter(timeout / 2));
-    };
-    const onHedge = () => {
-      hedgeTimer = null;
-      if (done || !more()) return;
-      if (debug(cfg)) console.log(`[DoH] Upstream[${index}] slow server; asking ${order[launched].protocol} ${order[launched].address} too`);
+  const finish = (res) => {
+    done = true;
+    clearTimeout(hedgeTimer);
+    // Give back the trials of the servers this lookup did not ask.
+    for (const s of order.slice(launched)) if (trials.includes(s)) healthOf(s).release();
+    resolve(res);
+  };
+  const more = () => launched < order.length && Date.now() < deadline;
+  const launch = () => {
+    const k = launched++;
+    pending++;
+    const p = queryServer(index, upstream, order[k], req, cfg, { deadline, track: true }).then(res => onFinish(k, res));
+    stragglers.push(p);
+  };
+  const armHedge = (s) => {
+    clearTimeout(hedgeTimer);
+    hedgeTimer = null;
+    if (launched === order.length) return;
+    hedgeTimer = setTimeout(onHedge, healthOf(s).hedgeAfter(timeout / 2));
+  };
+  const onHedge = () => {
+    hedgeTimer = null;
+    if (done || !more()) return;
+    if (debug(cfg)) console.log(`[DoH] Upstream[${index}] slow server; asking ${order[launched].protocol} ${order[launched].address} too`);
+    launch();
+    armHedge(order[launched - 1]);
+  };
+  const onFinish = (k, res) => {
+    pending--;
+    if (done) return;
+    if (res.ok) return finish(res);
+    if (!fallback || (!fallback.replied && res.replied)) fallback = res;
+    // An extra server needs no replacement while others are asked.
+    const extra = fastest || (k > 0 && k < batch);
+    if (more() && (!extra || pending === 0)) {
       launch();
       armHedge(order[launched - 1]);
-    };
-    const onFinish = (k, res) => {
-      pending--;
-      if (done) return;
-      if (res.ok) return finish(res);
-      if (!fallback || (!fallback.replied && res.replied)) fallback = res;
-      // An extra server needs no replacement while others are asked.
-      const extra = fastest || (k > 0 && k <= compare);
-      if (more() && (!extra || pending === 0)) {
-        launch();
-        armHedge(order[launched - 1]);
-      } else if (pending === 0) {
-        finish(fallback);
-      }
-    };
-
-    while (launched < batch) launch();
-    armHedge(order[first]);
-  });
+    } else if (pending === 0) {
+      finish(fallback);
+    }
+  };
+  const send = () => {
+    launch();
+    if (launched === batch) armHedge(order[first]);
+  };
+  return { batch, send, result };
 }
 
 function debug(cfg) {

@@ -4,7 +4,9 @@
 //
 // Implements:
 //   - RFC 1035  (DNS wire format, label encoding, compression)
-//   - RFC 3596  (AAAA records)
+//   - RFC 3596  (AAAA records), RFC 5952 (their text form)
+//   - RFC 3597  (unknown types: TYPEnnn and the \# form)
+//   - RFC 4343  (escapes in names)
 //   - RFC 2782  (SRV records)
 //   - RFC 4034  (DS, RRSIG, NSEC, DNSKEY; DNSSEC DO bit handling)
 //   - RFC 4035  (DNSSEC protocol: outgoing DO=1 forcing, non-DO response stripping)
@@ -18,39 +20,55 @@
 //   - RFC 8914  (EDE EDNS option, pass-through and generation)
 //   - RFC 9460  (SVCB / HTTPS records)
 
-import { formatPrefix, isForwardableEcsPrefix, makePrefix, parsePrefix } from "./ip.js";
+import { formatIP, formatPrefix, isForwardableEcsPrefix, makePrefix, parsePrefix, unmapIP } from "./ip.js";
 
 // Pre-computed hex lookup table - avoids per-byte toString calls in hot paths
 export const HEX_TABLE = new Array(256);
 for (let i = 0; i < 256; i++) HEX_TABLE[i] = i.toString(16).padStart(2, "0");
 
-const TEXT_DECODER = new TextDecoder("utf-8");
 const TEXT_ENCODER = new TextEncoder();
 
+// Record type mnemonics (IANA "Resource Record (RR) TYPEs").
 export const DNS_TYPE_TO_NUMBER = {
-  A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28,
-  SRV: 33, DNAME: 39, DS: 43, RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50,
-  SVCB: 64, HTTPS: 65, OPT: 41, CAA: 257, ANY: 255,
+  A: 1, NS: 2, MD: 3, MF: 4, CNAME: 5, SOA: 6, MB: 7, MG: 8, MR: 9, NULL: 10,
+  PTR: 12, HINFO: 13, MINFO: 14, MX: 15, TXT: 16, RP: 17, AFSDB: 18, X25: 19,
+  ISDN: 20, RT: 21, "NSAP-PTR": 23, SIG: 24, KEY: 25, PX: 26, GPOS: 27,
+  AAAA: 28, LOC: 29, NXT: 30, EID: 31, NIMLOC: 32, SRV: 33, NAPTR: 35, KX: 36,
+  CERT: 37, DNAME: 39, OPT: 41, DS: 43, SSHFP: 44, RRSIG: 46, NSEC: 47,
+  DNSKEY: 48, DHCID: 49, NSEC3: 50, NSEC3PARAM: 51, TLSA: 52, SMIMEA: 53,
+  HIP: 55, NINFO: 56, RKEY: 57, TALINK: 58, CDS: 59, CDNSKEY: 60,
+  OPENPGPKEY: 61, CSYNC: 62, ZONEMD: 63, SVCB: 64, HTTPS: 65, DSYNC: 66,
+  SPF: 99, UINFO: 100, UID: 101, GID: 102, NID: 104, L32: 105, L64: 106,
+  LP: 107, EUI48: 108, EUI64: 109, NXNAME: 128, TKEY: 249, TSIG: 250,
+  IXFR: 251, AXFR: 252, ANY: 255, URI: 256, CAA: 257, AVC: 258, RESINFO: 261,
+  WALLET: 262, CLA: 263, IPN: 264, TA: 32768, DLV: 32769, DELEG: 65432,
+  DELEGPARAM: 65433,
 };
 
 export const DNS_NUMBER_TO_TYPE = Object.fromEntries(
   Object.entries(DNS_TYPE_TO_NUMBER).map(([k, v]) => [v, k])
 );
 
-// Returns the canonical upper-case DNS type string for a given name or number.
+// A type given as a number or in the form "TYPEnnn" (RFC 3597 Section 5).
+const TYPE_NUMBER_RE = /^(?:TYPE)?([0-9]+)$/;
+
+// Returns the canonical upper-case DNS type string for a mnemonic, a number or
+// the "TYPEnnn" form (RFC 3597 Section 5): the mnemonic when there is one, else
+// the number. Anything else is returned in upper case.
 export function normalizeType(type) {
   if (!type) return "A";
   const upper = type.toUpperCase();
   if (DNS_TYPE_TO_NUMBER[upper] !== undefined) return upper;
-  const num = parseInt(upper, 10);
-  if (!isNaN(num) && DNS_NUMBER_TO_TYPE[num]) return DNS_NUMBER_TO_TYPE[num];
-  return upper;
+  const m = TYPE_NUMBER_RE.exec(upper);
+  if (!m) return upper;
+  const num = Number(m[1]);
+  return DNS_NUMBER_TO_TYPE[num] || String(num);
 }
 
 // Fast ASCII test - avoids URL constructor for pure-ASCII domains (common case)
-const ASCII_RE = /^[\x00-\x7F]+$/;
+export const ASCII_RE = /^[\x00-\x7F]*$/;
 
-// Converts a domain name to ACE / Punycode lowercase for cache key consistency.
+// Converts a domain name to ACE / Punycode in lower case.
 // Implements WHATWG URL Standard SS.3.3 IDN toASCII processing.
 export function toASCII(name) {
   if (ASCII_RE.test(name)) return name.toLowerCase();
@@ -206,22 +224,80 @@ function foldAscii(b) {
   return b >= 0x41 && b <= 0x5a ? b | 0x20 : b;
 }
 
-// Canonical text of one label for a cache key. ASCII letters are lower-cased --
-// the only case folding DNS performs (RFC 4343 Section 3) -- other printable
-// ASCII is kept, "." and "\" are escaped, and every remaining octet is written
-// as \DDD (RFC 4343 Section 2.1). Unlike the UTF-8 decoding readDnsName uses for
-// display, this is injective: two labels share a form only when a resolver
-// treats them as the same label.
-export function keyLabel(bytes) {
+// Text of one label (RFC 4343 Section 2.1): printable ASCII is kept, "." and "\"
+// are escaped, and every other octet is written as \DDD. Two labels share a form
+// only when their octets are the same.
+function labelText(bytes) {
   let s = "";
   for (let i = 0; i < bytes.length; i++) {
     const b = bytes[i];
-    if (b >= 0x41 && b <= 0x5a) s += String.fromCharCode(foldAscii(b));
-    else if (b === 0x2e || b === 0x5c) s += "\\" + String.fromCharCode(b);
+    if (b === 0x2e || b === 0x5c) s += "\\" + String.fromCharCode(b);
     else if (b > 0x20 && b < 0x7f) s += String.fromCharCode(b);
     else s += "\\" + String(b).padStart(3, "0");
   }
   return s;
+}
+
+// Canonical text of one label for a cache key: ASCII letters are lower-cased,
+// the only case folding DNS performs (RFC 4343 Section 3). Two labels share a
+// form only when a resolver treats them as the same label.
+export function keyLabel(bytes) {
+  return asciiLower(labelText(bytes));
+}
+
+/**
+ * The labels of a name in text form, with the escapes "\X" and "\DDD" read (RFC
+ * 1035 Section 5.1). Other characters stand for their UTF-8 octets. A trailing
+ * dot is optional.
+ *
+ * Null when the name has no valid wire form: a bad escape, an empty label, a
+ * label over 63 octets or a name over 255 octets (RFC 1035 Section 2.3.4).
+ *
+ * @param {string} name - "." for the root
+ * @returns {Uint8Array[]|null}
+ */
+function textLabels(name) {
+  if (name === ".") return [];
+  const text = TEXT_ENCODER.encode(name);
+  const digit = (i) => text[i] >= 0x30 && text[i] <= 0x39;
+  const labels = [];
+  let label = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === 0x2e) {
+      labels.push(label);
+      label = [];
+    } else if (text[i] !== 0x5c) {
+      label.push(text[i]);
+    } else if (digit(i + 1)) {
+      if (!digit(i + 2) || !digit(i + 3)) return null;
+      const octet = (text[i + 1] - 0x30) * 100 + (text[i + 2] - 0x30) * 10 + text[i + 3] - 0x30;
+      if (octet > 255) return null;
+      label.push(octet);
+      i += 3;
+    } else {
+      if (!(text[++i] < 0x80)) return null; // nothing, or not ASCII
+      label.push(text[i]);
+    }
+  }
+  if (label.length || !labels.length) labels.push(label);
+  let length = 1; // root label
+  for (const l of labels) {
+    if (l.length === 0 || l.length > 63) return null;
+    length += 1 + l.length;
+  }
+  return length > 255 ? null : labels.map(l => Uint8Array.from(l));
+}
+
+/**
+ * A name in text form as replies write it: escapes in one form (labelText),
+ * ASCII case kept, a trailing dot. Null when it has no valid wire form.
+ *
+ * @param {string} name
+ * @returns {string|null}
+ */
+export function presentName(name) {
+  const labels = textLabels(name);
+  return labels && labels.map(labelText).join(".") + ".";
 }
 
 /**
@@ -923,8 +999,9 @@ export function upstreamQueryHeader(buf) {
 
 /**
  * The QTYPE a JSON ?type= value names, as normalizeType returns it: a known
- * mnemonic, a decimal number, or the RFC 3597 Section 5 form "TYPEnnn".
- * Returns null for anything else, which no wire query can carry.
+ * mnemonic, a decimal number, or the RFC 3597 Section 5 form "TYPEnnn". Returns
+ * null for anything else, and for type 0, which is reserved (RFC 6895 Section
+ * 3.1).
  *
  * @param {string} type
  * @returns {number|null}
@@ -932,10 +1009,9 @@ export function upstreamQueryHeader(buf) {
 export function jsonQtype(type) {
   const known = DNS_TYPE_TO_NUMBER[type];
   if (known !== undefined) return known;
-  const m = /^(?:TYPE)?(\d{1,5})$/.exec(type);
-  if (!m) return null;
-  const n = Number(m[1]);
-  return n <= 65535 ? n : null;
+  const m = TYPE_NUMBER_RE.exec(type);
+  const n = m ? Number(m[1]) : 0;
+  return n >= 1 && n <= 65535 ? n : null;
 }
 
 /**
@@ -946,45 +1022,22 @@ export function jsonQtype(type) {
  * cache) rides in an ECS option, where processEdnsOutgoing reads a wire
  * client's.
  *
- * Each label is the UTF-8 encoding of the name's text between dots; the name
- * is the cache key's, so the key and the query cannot name different domains.
- * Returns null when the name has no valid wire form: an empty label, a label
- * over 63 octets or a name over 255 octets (RFC 1035 Section 2.3.4).
+ * The name is the cache key's, so the key and the query cannot name different
+ * domains. Returns null when it has no valid wire form (textLabels).
  *
- * @param {string} name - Canonical name ("." for the root)
+ * @param {string|null} name - Canonical name ("." for the root)
  * @param {number} qtype
  * @param {boolean} cd
  * @param {string|null} [ecsSubnet] - Forwarded subnet ("address/length")
  * @returns {Uint8Array|null}
  */
 export function buildJsonWireQuery(name, qtype, cd, ecsSubnet = null) {
-  const labels = [];
-  let nameLen = 1; // root label
-  if (name !== ".") {
-    for (const text of name.split(".")) {
-      const label = TEXT_ENCODER.encode(text);
-      if (label.length === 0 || label.length > 63) return null;
-      labels.push(label);
-      nameLen += 1 + label.length;
-    }
-  }
-  if (nameLen > 255) return null;
+  const labels = name === null ? null : textLabels(name);
+  if (!labels) return null;
 
-  const buf = new Uint8Array(12 + nameLen + 4);
-  buf[2] = 0x01;            // RD=1
-  buf[3] = cd ? 0x10 : 0;   // CD
-  buf[5] = 1;               // QDCOUNT=1
-  let off = 12;
-  for (const label of labels) {
-    buf[off++] = label.length;
-    buf.set(label, off);
-    off += label.length;
-  }
-  buf[off++] = 0;
-  buf[off++] = (qtype >> 8) & 0xff;
-  buf[off++] = qtype & 0xff;
-  buf[off++] = 0;
-  buf[off] = 1;             // QCLASS IN
+  const buf = Uint8Array.of(
+    0, 0, 0x01, cd ? 0x10 : 0, 0, 1, 0, 0, 0, 0, 0, 0, // RD=1, CD, QDCOUNT=1
+    ...wireLabels(labels), (qtype >> 8) & 0xff, qtype & 0xff, 0, 1); // QCLASS IN
 
   const prefix = ecsSubnet ? parsePrefix(ecsSubnet) : null;
   return prefix ? appendOpt(buf, buildOptRecord(false, [{ code: 8, data: ecsOptionData(prefix) }])) : buf;
@@ -996,8 +1049,8 @@ export function buildJsonWireQuery(name, qtype, cd, ecsSubnet = null) {
  *   - RD and CD are copied from the query (RFC 1035 S4.1.1, RFC 4035 S3.1.6).
  *   - AD is kept only when the query set DO or AD (RFC 6840 Section 5.8).
  *   - The question is the client's own bytes (DNS 0x20 case kept).
- *   - With EDNS, an OPT record with the client's DO bit, and ECS only if the
- *     query had it (RFC 7871 Section 7.2).
+ *   - With EDNS, an OPT record with the client's DO bit, and ECS and NSID only
+ *     if the query had them (RFC 7871 Section 7.2, RFC 5001 Section 2.2).
  *   - Without EDNS, no OPT record, and so no EDE (RFC 6891 Section 7).
  * The ID is restored by the caller.
  *
@@ -1016,8 +1069,8 @@ export function restampReply(buf, query) {
   const opt = parseOpt(buf);
   if (!queryOpt) return opt ? removeOpt(buf, opt) : buf;
   if (!opt) return appendOpt(buf, buildOptRecord(queryOpt.doBit, []));
-  const keepEcs = queryOpt.options.some(o => o.code === 8);
-  const options = keepEcs ? opt.options : opt.options.filter(o => o.code !== 8);
+  const asked = (code) => queryOpt.options.some(o => o.code === code);
+  const options = opt.options.filter(o => (o.code !== 8 && o.code !== 3) || asked(o.code));
   if (opt.doBit === queryOpt.doBit && options.length === opt.options.length) return buf;
   return replaceOpt(buf, opt, buildOptRecord(queryOpt.doBit, options, opt.extRcode));
 }
@@ -1065,9 +1118,7 @@ export function synthesizeDname(buf) {
     }
     if (!dname) return buf;
 
-    const rdata = [];
-    for (const label of [...qname.slice(0, dname.prefix), ...dname.target]) rdata.push(label.length, ...label);
-    rdata.push(0);
+    const rdata = wireLabels([...qname.slice(0, dname.prefix), ...dname.target]);
     if (rdata.length > 255) return buf;
 
     const rr = new Uint8Array(12 + rdata.length);
@@ -1105,6 +1156,14 @@ export function nameLabels(buf, off) {
     off += 1 + len;
   }
   return { labels, offset: next < 0 ? off + 1 : next };
+}
+
+// Uncompressed wire form of a name given as raw labels (see nameLabels).
+export function wireLabels(labels) {
+  const out = [];
+  for (const l of labels) out.push(l.length, ...l);
+  out.push(0);
+  return out;
 }
 
 // True when two label lists name the same domain (ASCII case folded).
@@ -1240,6 +1299,20 @@ export function stripDnssecFromJson(json, queryQtype) {
 }
 
 /**
+ * True unless an upstream reply carries a client cookie other than the one the
+ * query sent (RFC 7873 Section 5.3). A reply without a COOKIE option matches.
+ *
+ * @param {Uint8Array} buf - Upstream DNS wire response
+ * @param {Uint8Array} sent - The query's COOKIE option data
+ * @returns {boolean}
+ */
+export function replyCookieMatches(buf, sent) {
+  const opt = parseOpt(buf);
+  const cookie = opt && opt.options.find(o => o.code === 10);
+  return !cookie || sent.subarray(0, 8).every((b, i) => cookie.data[i] === b);
+}
+
+/**
  * Process the EDNS OPT record in an upstream wire response before caching or
  * returning it to the client.
  *
@@ -1301,50 +1374,6 @@ export function processEdnsIncoming(buf, cfg, onServerCookie) {
 }
 
 /**
- * Clear the DNSSEC OK (DO) bit in a DNS wire response OPT record when the
- * originating client did not set DO=1 in its query (RFC 6891 Section 6.1.4 /
- * RFC 3225: the DO bit of the query must be mirrored in the response; cached
- * copies always carry DO=1). Returns the original buffer unchanged when no
- * OPT record is present or the DO bit is already cleared.
- *
- * @param {Uint8Array} buf - DNS wire response
- * @returns {Uint8Array}
- */
-export function clearDoBitInResponse(buf) {
-  if (buf.length < 12) return buf;
-  const opt = parseOpt(buf);
-  if (!opt || !opt.doBit) return buf;
-  return replaceOpt(buf, opt, buildOptRecord(false, opt.options, opt.extRcode));
-}
-
-/**
- * True when a wire query carries an EDNS OPT record, i.e. the client
- * implements EDNS (RFC 6891).
- *
- * @param {Uint8Array|null} buf
- * @returns {boolean}
- */
-export function hasOptRecord(buf) {
-  return !!buf && parseOpt(buf) !== null;
-}
-
-/**
- * Remove the OPT record from a wire response for a client whose query had
- * none. RFC 6891 Section 7: such a requestor implements no part of EDNS, and
- * the responder MUST NOT include an OPT record -- which also drops any EDE,
- * since RFC 8914 Section 2 carries it only to queries that had an OPT.
- * Returns the buffer unchanged when it has no OPT record.
- *
- * @param {Uint8Array} buf - DNS wire response
- * @returns {Uint8Array}
- */
-export function stripOptRecord(buf) {
-  if (!buf || buf.length < 12) return buf;
-  const opt = parseOpt(buf);
-  return opt ? removeOpt(buf, opt) : buf;
-}
-
-/**
  * Returns true if the DNS wire message has the DNSSEC OK (DO) bit set in its
  * EDNS OPT record (RFC 6891 Section 6.1.4). Returns false if there is no OPT
  * record or the DO bit is not set.
@@ -1398,12 +1427,14 @@ export function injectNsidToResponse(buf, nsidValue) {
 }
 
 // Reads a DNS name (including pointer compression) starting at off.
-// Returns { name: string, offset: number } where offset is after the name.
+// Returns { name, offset, complete }: offset is after the name, and complete is
+// false when the name runs past the end of buf.
 export function readDnsName(buf, off) {
   const labels = [];
   let jumped = false;
   let returnOffset = off;
   let hops = 0;
+  let complete = false;
 
   while (off < buf.length) {
     // Guard against malformed packets with circular compression pointers (RFC 1035 SS.4.1.4)
@@ -1411,6 +1442,7 @@ export function readDnsName(buf, off) {
     const len = buf[off];
     if (len === 0) {
       if (!jumped) returnOffset = off + 1;
+      complete = true;
       break;
     }
     if ((len & 0xc0) === 0xc0) {
@@ -1420,175 +1452,292 @@ export function readDnsName(buf, off) {
       continue;
     }
     off += 1;
-    // RFC 4343 Section 2.1: a label may legally contain a dot, so escape it in
-    // the presentation form. Joining raw labels with "." would map the single
-    // label "example.com" onto the same string as the two labels
-    // "example" + "com", while the upstream resolves the name the wire bytes
-    // actually encode -- letting a cache key built from this string collide
-    // with an unrelated query.
-    labels.push(TEXT_DECODER.decode(buf.subarray(off, off + len))
-      .replace(/\\/g, "\\\\").replace(/\./g, "\\."));
+    // A label may hold a dot. Unescaped, the one label "example.com" would read
+    // as the two labels "example" and "com", a different name.
+    labels.push(labelText(buf.subarray(off, off + len)));
     off += len;
     if (!jumped) returnOffset = off;
   }
 
-  return { name: labels.join(".") + ".", offset: returnOffset };
+  return { name: labels.join(".") + ".", offset: returnOffset, complete };
 }
 
-// Parse the DNS type bit maps field used in NSEC (RFC 4034) and NSEC3 (RFC 5155)
-// into an array of type name strings. Processing stops at endOff.
-function parseBitmap(buf, startOff, endOff) {
-  const types = [];
-  let p = startOff;
-  while (p + 2 <= endOff) {
-    const windowBlock = buf[p];
-    const bitmapLen   = buf[p + 1];
-    p += 2;
-    for (let i = 0; i < bitmapLen && p + i < buf.length; i++) {
-      const byte = buf[p + i];
-      for (let bit = 7; bit >= 0; bit--) {
-        if (byte & (1 << bit)) {
-          const rrtype = windowBlock * 256 + i * 8 + (7 - bit);
-          types.push(DNS_NUMBER_TO_TYPE[rrtype] || rrtype.toString());
-        }
-      }
-    }
-    p += bitmapLen;
+// ---------------------------------------------------------------------------
+// RDATA text
+// ---------------------------------------------------------------------------
+
+// A type in text: its mnemonic, else "TYPEnnn" (RFC 3597 Section 5).
+function typeText(rrtype) {
+  return DNS_NUMBER_TO_TYPE[rrtype] || `TYPE${rrtype}`;
+}
+
+// Octets as a quoted character-string (RFC 1035 Section 5.1).
+function quoted(bytes) {
+  let s = '"';
+  for (const b of bytes) {
+    if (b === 0x22 || b === 0x5c) s += "\\" + String.fromCharCode(b);
+    else if (b >= 0x20 && b < 0x7f) s += String.fromCharCode(b);
+    else s += "\\" + String(b).padStart(3, "0");
   }
-  return types;
+  return s + '"';
 }
 
-// Parses an RDATA field into a human-readable string.
-// Falls back to hex encoding for unknown or malformed types.
-export function parseRdata(buf, off, rrtype, rdlength) {
-  try {
-    switch (rrtype) {
-      case 1: // A (RFC 1035)
-        if (rdlength === 4) return `${buf[off]}.${buf[off+1]}.${buf[off+2]}.${buf[off+3]}`;
-        break;
-      case 28: { // AAAA (RFC 3596)
-        if (rdlength === 16) {
-          const p = new Array(8);
-          for (let i = 0; i < 8; i++) p[i] = ((buf[off+i*2]<<8)|buf[off+i*2+1]).toString(16);
-          return p.join(":");
-        }
-        break;
-      }
-      case 2: case 5: case 12: // NS, CNAME, PTR (RFC 1035)
-        return readDnsName(buf, off).name;
-      case 6: { // SOA (RFC 1035)
-        const mname = readDnsName(buf, off);
-        const rname = readDnsName(buf, mname.offset);
-        let p = rname.offset;
-        const s  = ((buf[p]<<24)|(buf[p+1]<<16)|(buf[p+2]<<8)|buf[p+3])>>>0; p+=4;
-        const rf = ((buf[p]<<24)|(buf[p+1]<<16)|(buf[p+2]<<8)|buf[p+3])>>>0; p+=4;
-        const rt = ((buf[p]<<24)|(buf[p+1]<<16)|(buf[p+2]<<8)|buf[p+3])>>>0; p+=4;
-        const ex = ((buf[p]<<24)|(buf[p+1]<<16)|(buf[p+2]<<8)|buf[p+3])>>>0; p+=4;
-        const mn = ((buf[p]<<24)|(buf[p+1]<<16)|(buf[p+2]<<8)|buf[p+3])>>>0;
-        return `${mname.name} ${rname.name} ${s} ${rf} ${rt} ${ex} ${mn}`;
-      }
-      case 15: { // MX (RFC 1035)
-        const pref = (buf[off] << 8) | buf[off + 1];
-        return `${pref} ${readDnsName(buf, off + 2).name}`;
-      }
-      case 16: { // TXT (RFC 1035)
-        let txt = "";
-        let p = off;
-        const end = off + rdlength;
-        while (p < end) {
-          const slen = buf[p++];
-          for (let i = 0; i < slen && p < end; i++) txt += String.fromCharCode(buf[p++]);
-        }
-        return `"${txt}"`;
-      }
-      case 33: { // SRV (RFC 2782)
-        if (rdlength >= 6) {
-          const prio   = (buf[off]     << 8) | buf[off + 1];
-          const weight = (buf[off + 2] << 8) | buf[off + 3];
-          const port   = (buf[off + 4] << 8) | buf[off + 5];
-          const { name: target } = readDnsName(buf, off + 6);
-          return `${prio} ${weight} ${port} ${target}`;
-        }
-        break;
-      }
-      case 39: // DNAME (RFC 6672)
-        return readDnsName(buf, off).name;
-      case 43: { // DS (RFC 4034 Section 5.1)
-        if (rdlength >= 4) {
-          const tag   = (buf[off] << 8) | buf[off + 1];
-          const alg   = buf[off + 2];
-          const dtype = buf[off + 3];
-          return `${tag} ${alg} ${dtype} ${bytesToHex(buf.subarray(off + 4, off + rdlength))}`;
-        }
-        break;
-      }
-      case 46: { // RRSIG (RFC 4034 Section 3.1)
-        if (rdlength >= 18) {
-          const tc     = (buf[off] << 8) | buf[off + 1];
-          const alg    =  buf[off + 2];
-          const labels =  buf[off + 3];
-          const origTtl = ((buf[off+4]<<24)|(buf[off+5]<<16)|(buf[off+6]<<8)|buf[off+7])>>>0;
-          const sigExp  = ((buf[off+8]<<24)|(buf[off+9]<<16)|(buf[off+10]<<8)|buf[off+11])>>>0;
-          const sigInc  = ((buf[off+12]<<24)|(buf[off+13]<<16)|(buf[off+14]<<8)|buf[off+15])>>>0;
-          const keyTag  = (buf[off+16] << 8) | buf[off+17];
-          const signerR = readDnsName(buf, off + 18);
-          const sigBytes = buf.subarray(signerR.offset, off + rdlength);
-          const sigB64 = bytesToBase64(sigBytes);
-          const tcName = DNS_NUMBER_TO_TYPE[tc] || String(tc);
-          return `${tcName} ${alg} ${labels} ${origTtl} ${sigExp} ${sigInc} ${keyTag} ${signerR.name} ${sigB64}`;
-        }
-        break;
-      }
-      case 47: { // NSEC (RFC 4034 Section 4.1)
-        const nextDom = readDnsName(buf, off);
-        const types = parseBitmap(buf, nextDom.offset, off + rdlength);
-        return `${nextDom.name} ${types.join(" ")}`;
-      }
-      case 48: { // DNSKEY (RFC 4034 Section 2.1)
-        if (rdlength >= 4) {
-          const flags = (buf[off] << 8) | buf[off + 1];
-          const proto =  buf[off + 2];
-          const alg   =  buf[off + 3];
-          const keyBytes = buf.subarray(off + 4, off + rdlength);
-          const keyB64 = bytesToBase64(keyBytes);
-          return `${flags} ${proto} ${alg} ${keyB64}`;
-        }
-        break;
-      }
-      case 50: { // NSEC3 (RFC 5155 Section 3.2)
-        if (rdlength >= 5) {
-          const hashAlg = buf[off];
-          const flags   = buf[off + 1];
-          const iters   = (buf[off + 2] << 8) | buf[off + 3];
-          const saltLen = buf[off + 4];
-          let p = off + 5;
-          const salt = saltLen === 0 ? "-" : bytesToHex(buf.subarray(p, p + saltLen));
-          p += saltLen;
-          if (p + 1 > off + rdlength) break;
-          const hashLen = buf[p++];
-          const nextHash = encodeBase32Hex(buf.subarray(p, p + hashLen));
-          p += hashLen;
-          const types = parseBitmap(buf, p, off + rdlength);
-          return `${hashAlg} ${flags} ${iters} ${salt} ${nextHash} ${types.join(" ")}`;
-        }
-        break;
-      }
-      case 257: { // CAA (RFC 8659 Section 4)
-        if (rdlength >= 2) {
-          const flagByte = buf[off];
-          const tagLen   = buf[off + 1];
-          if (off + 2 + tagLen <= off + rdlength) {
-            const tag   = TEXT_DECODER.decode(buf.subarray(off + 2, off + 2 + tagLen));
-            const value = TEXT_DECODER.decode(buf.subarray(off + 2 + tagLen, off + rdlength));
-            return `${flagByte} ${tag} "${value}"`;
-          }
-        }
-        break;
-      }
+// An address in text (RFC 5952; Section 5 for an IPv4-mapped one).
+function addressText(addr) {
+  const v4 = unmapIP(addr);
+  return v4.length === addr.length ? formatIP(addr) : `::ffff:${formatIP(v4)}`;
+}
+
+// The type mnemonics in a type bit map (RFC 4034 Section 4.1.2).
+function typeBitmap(map) {
+  const types = [];
+  for (let p = 0; p < map.length;) {
+    const [window, length] = [map[p], map[p + 1]];
+    p += 2;
+    if (!(length >= 1 && length <= 32) || p + length > map.length) throw new RangeError("bad type bit map");
+    for (let i = 0; i < length * 8; i++) {
+      if (map[p + (i >> 3)] & (0x80 >> (i & 7))) types.push(typeText(window * 256 + i));
     }
+    p += length;
+  }
+  return types.join(" ");
+}
+
+// SvcParamKey names (RFC 9460 Section 14.3.2, RFC 9461, RFC 9540).
+const SVC_PARAM_KEYS = ["mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint", "dohpath", "ohttp"];
+const svcKeyText = (key) => SVC_PARAM_KEYS[key] || `key${key}`;
+
+// The list of size-octet items a value holds, which must not be empty.
+function items(value, size) {
+  if (value.length === 0 || value.length % size) throw new RangeError("bad list length");
+  return Array.from({ length: value.length / size }, (_, i) => value.subarray(i * size, (i + 1) * size));
+}
+
+// An alpn value: a comma-separated list, in which "," and "\" are escaped once
+// for the list and again for the character-string (RFC 9460 Appendix A.1).
+function alpnText(value) {
+  const ids = [];
+  for (let p = 0; p < value.length || !ids.length; p += 1 + value[p]) {
+    const id = value.subarray(p + 1, p + 1 + value[p]);
+    if (id.length === 0 || id.length !== value[p]) throw new RangeError("bad alpn-id");
+    ids.push(quoted(id).slice(1, -1).replace(/\\\\|,/g, c => c === "," ? "\\\\\\044" : "\\\\\\092"));
+  }
+  return `"${ids.join(",")}"`;
+}
+
+// The value of one SvcParam (RFC 9460 Section 7).
+function svcValueText(key, value) {
+  switch (key) {
+    case 0: return `"${items(value, 2).map(k => svcKeyText((k[0] << 8) | k[1])).join(",")}"`;
+    case 1: return alpnText(value);
+    case 3:
+      if (value.length !== 2) throw new RangeError("bad port");
+      return `"${(value[0] << 8) | value[1]}"`;
+    case 4: return `"${items(value, 4).map(addressText).join(",")}"`;
+    case 5: return `"${bytesToBase64(value)}"`;
+    case 6: return `"${items(value, 16).map(addressText).join(",")}"`;
+    case 2: case 8:
+      if (value.length) throw new RangeError("value not empty");
+      return '""';
+    default: return quoted(value);
+  }
+}
+
+// SvcParams, whose keys must be in ascending order (RFC 9460 Section 2.2).
+function svcParamsText(params) {
+  const out = [];
+  let last = -1;
+  for (let p = 0; p < params.length;) {
+    const key = (params[p] << 8) | params[p + 1];
+    const end = p + 4 + ((params[p + 2] << 8) | params[p + 3]);
+    if (!(end <= params.length) || key <= last) throw new RangeError("bad SvcParams");
+    out.push(`${svcKeyText(key)}=${svcValueText(key, params.subarray(p + 4, end))}`);
+    last = key;
+    p = end;
+  }
+  return out.join(" ");
+}
+
+// A DNSSEC time as YYYYMMDDHHmmSS in UTC (RFC 4034 Section 3.2).
+function timeText(seconds) {
+  return new Date(seconds * 1000).toISOString().replace(/\.\d+Z$|[-:T]/g, "");
+}
+
+// LOC RDATA (RFC 1876 Sections 2 and 3). Only version 0 has a text form.
+function locText(rdata) {
+  if (rdata.length !== 16 || rdata[0] !== 0) throw new RangeError("not LOC version 0");
+  const angle = (off, positive, negative) => {
+    const v = readU32(rdata, off) - 0x80000000;
+    const ms = Math.abs(v);
+    const two = (n) => String(Math.floor(n)).padStart(2, "0");
+    return `${two(ms / 3600000)} ${two(ms / 60000 % 60)} ${(ms % 60000 / 1000).toFixed(3)} ${v > 0 ? positive : negative}`;
+  };
+  const altitude = readU32(rdata, 12);
+  const metres = altitude / 100 - 100000;
+  // Centimetres as mantissa and power of ten, one per nibble.
+  const size = (b) => {
+    const [mantissa, power] = [b >> 4, b & 15];
+    return power < 2 ? `0.${String(mantissa * (power ? 10 : 1)).padStart(2, "0")}m` : `${mantissa}${"0".repeat(power - 2)}m`;
+  };
+  return [angle(4, "N", "S"), angle(8, "E", "W"), `${metres.toFixed(altitude % 100 ? 2 : 0)}m`,
+    size(rdata[1]), size(rdata[2]), size(rdata[3])].join(" ");
+}
+
+// CERT certificate types (RFC 4398 Section 2.1).
+const CERT_TYPES = {
+  1: "PKIX", 2: "SPKI", 3: "PGP", 4: "IPKIX", 5: "ISPKI", 6: "IPGP", 7: "ACPKIX", 8: "IACPKIX", 253: "URI", 254: "OID",
+};
+
+// The fields of each type's RDATA, in order, one letter each:
+//   1 2 4  unsigned integer of that many octets
+//   8      the same, 64 bits
+//   n      domain name
+//   T      record type
+//   c      CERT type
+//   d      DSYNC scheme (RFC 9859 Section 2.2)
+//   D      DNSSEC time
+//   s      character-string
+//   S      character-string that may be left out
+//   g      CAA tag (RFC 8659 Section 4.1)
+//   x      hex with a length octet, "-" when empty (RFC 5155 Section 3.3)
+//   y      base32hex with a length octet
+//   i I    four groups of four hex digits, lower or upper case (RFC 6742)
+// and, up to the end of the RDATA:
+//   a      address
+//   e      EUI address (RFC 7043)
+//   k      HIP (RFC 8005 Section 6)
+//   t      character-strings
+//   q      one string with no length octet
+//   h H    hex, lower or upper case
+//   b      base64
+//   m      type bit map
+//   p      SvcParams
+//   l      LOC
+const RDATA_FIELDS = {
+  1: "a", 2: "n", 3: "n", 4: "n", 5: "n", 6: "nn44444", 7: "n", 8: "n", 9: "n",
+  12: "n", 13: "ss", 14: "nn", 15: "2n", 16: "t", 17: "nn", 18: "2n", 19: "s",
+  20: "sS", 21: "2n", 23: "n", 24: "T114DD2nb", 25: "211b", 26: "2nn", 27: "sss",
+  28: "a", 29: "l", 31: "H", 32: "h", 33: "222n", 35: "22sssn", 36: "2n",
+  37: "c21b", 39: "n", 43: "211H", 44: "11H", 46: "T114DD2nb", 47: "nm", 48: "211b", 49: "b",
+  50: "112xym", 51: "112x", 52: "111h", 53: "111h", 55: "k", 56: "t",
+  57: "211b", 58: "nn", 59: "211H", 60: "211b", 61: "b", 62: "42m", 63: "411h",
+  64: "2np", 65: "2np", 66: "Td2n", 99: "t", 100: "s", 101: "4", 102: "4",
+  104: "2i", 105: "2a", 106: "2I", 107: "2n", 108: "e", 109: "e", 256: "22q",
+  257: "1gq", 258: "t", 261: "t", 262: "t", 263: "t", 264: "8", 32768: "211H",
+  32769: "211H",
+};
+
+/**
+ * RDATA in the text form its RFC defines. A type with no entry in RDATA_FIELDS
+ * and RDATA that does not fit its type are written in the generic form,
+ * "\# length hex" (RFC 3597 Section 5).
+ *
+ * @param {Uint8Array} buf
+ * @param {number} off
+ * @param {number} rrtype
+ * @param {number} rdlength
+ * @returns {string}
+ */
+export function parseRdata(buf, off, rrtype, rdlength) {
+  const end = off + rdlength;
+  const rdata = buf.subarray(off, end);
+  try {
+    if (RDATA_FIELDS[rrtype] && end <= buf.length) return rdataText(buf, off, end, rrtype);
   } catch {}
-  // Unknown or malformed: return hex
-  return bytesToHex(buf.subarray(off, off + rdlength));
+  return `\\# ${rdata.length} ${bytesToHex(rdata)}`.trimEnd();
+}
+
+function rdataText(buf, off, end, rrtype) {
+  let p = off;
+  const take = (n) => {
+    if (p + n > end) throw new RangeError("RDATA too short");
+    p += n;
+    return buf.subarray(p - n, p);
+  };
+  const uint = (n) => take(n).reduce((v, b) => v * 256 + b, 0);
+  const takeName = () => {
+    const { name, offset, complete } = readDnsName(buf, p);
+    if (!complete) throw new RangeError("name cut short");
+    take(offset - p);
+    return name;
+  };
+  const out = [];
+  for (const field of RDATA_FIELDS[rrtype]) {
+    switch (field) {
+      case "1": case "2": case "4": out.push(uint(Number(field))); break;
+      case "8": out.push(String(BigInt(`0x${bytesToHex(take(8))}`))); break;
+      case "n": out.push(takeName()); break;
+      case "T": out.push(typeText(uint(2))); break;
+      case "c": {
+        const type = uint(2);
+        out.push(CERT_TYPES[type] || type);
+        break;
+      }
+      case "d": {
+        const scheme = uint(1);
+        out.push(scheme === 1 ? "NOTIFY" : scheme);
+        break;
+      }
+      case "D": out.push(timeText(uint(4))); break;
+      case "S": if (p === end) break; // falls through
+      case "s": out.push(quoted(take(uint(1)))); break;
+      case "g": {
+        const tag = String.fromCharCode(...take(uint(1)));
+        if (!/^[0-9A-Za-z]+$/.test(tag)) throw new RangeError("bad CAA tag");
+        out.push(tag);
+        break;
+      }
+      case "x": out.push(bytesToHex(take(uint(1))).toUpperCase() || "-"); break;
+      case "y": out.push(encodeBase32Hex(take(uint(1)))); break;
+      case "i": out.push(bytesToHex(take(8)).match(/.{4}/g).join(":")); break;
+      case "I": out.push(bytesToHex(take(8)).toUpperCase().match(/.{4}/g).join(":")); break;
+      case "e":
+        if (end - p !== (rrtype === 108 ? 6 : 8)) throw new RangeError("bad address length");
+        out.push(bytesToHex(take(end - p)).match(/../g).join("-"));
+        break;
+      case "k": {
+        const [hitLength, algorithm, keyLength] = [uint(1), uint(1), uint(2)];
+        if (!hitLength || !keyLength) throw new RangeError("empty HIP field");
+        out.push(algorithm, bytesToHex(take(hitLength)), bytesToBase64(take(keyLength)));
+        while (p < end) out.push(takeName());
+        break;
+      }
+      case "a":
+        if (end - p !== (rrtype === 28 ? 16 : 4)) throw new RangeError("bad address length");
+        out.push(addressText(take(end - p)));
+        break;
+      case "t":
+        do out.push(quoted(take(uint(1)))); while (p < end);
+        break;
+      case "q": out.push(quoted(take(end - p))); break;
+      case "h": out.push(bytesToHex(take(end - p))); break;
+      case "H": out.push(bytesToHex(take(end - p)).toUpperCase()); break;
+      case "b": out.push(bytesToBase64(take(end - p))); break;
+      case "m": out.push(typeBitmap(take(end - p))); break;
+      case "p": out.push(svcParamsText(take(end - p))); break;
+      case "l": out.push(locText(take(end - p))); break;
+    }
+  }
+  if (p !== end) throw new RangeError("RDATA too long");
+  return out.filter(text => text !== "").join(" ");
+}
+
+/**
+ * Spell the queried name in a JSON reply as this client did, in the question
+ * and as the owner of any record: the reply may have been built for another
+ * client's spelling. Names are compared without ASCII case (RFC 4343).
+ *
+ * @param {object} json - Changed in place
+ * @param {string} shown - The name as the client spells it, with a trailing dot
+ */
+export function respellJsonName(json, shown) {
+  const key = asciiLower(shown);
+  for (const section of ["Question", "Answer", "Authority", "Additional"]) {
+    if (!Array.isArray(json?.[section])) continue;
+    for (const r of json[section]) {
+      if (typeof r?.name === "string" && asciiLower(r.name) === key) r.name = shown;
+    }
+  }
 }
 
 /**
@@ -1629,7 +1778,7 @@ export function wireToJson(buf) {
         off = offset;
         if (off + 10 > buf.length) break;
         const rrtype   = (buf[off] << 8) | buf[off + 1];
-        const ttl      = ((buf[off+4]<<24)|(buf[off+5]<<16)|(buf[off+6]<<8)|buf[off+7])>>>0;
+        const ttl      = readU32(buf, off + 4);
         const rdlength = (buf[off + 8] << 8) | buf[off + 9];
         off += 10;
         const data = parseRdata(buf, off, rrtype, rdlength);
@@ -1678,12 +1827,57 @@ function writeU32(buf, off, v) {
 }
 
 /**
+ * Turn the record TTLs of an upstream reply into the time each record may
+ * still be cached:
+ *
+ *   - an SOA in the authority section, which is there for a negative answer, is
+ *     lowered to its MINIMUM (RFC 2308 Section 5);
+ *   - age, the seconds an HTTP cache has held the reply, is taken off every
+ *     record, down to 0 (RFC 8484 Section 5.1).
+ *
+ * OPT is skipped: RFC 6891 Section 6.1.3 reuses its TTL field.
+ *
+ * @param {Uint8Array} buf - DNS wire response, changed in place; one that
+ *   cannot be parsed keeps the TTLs from there on
+ * @param {number} [age]
+ * @returns {Uint8Array} buf
+ */
+export function settleTtls(buf, age = 0) {
+  if (buf.length < 12) return buf;
+  const count = (off) => (buf[off] << 8) | buf[off + 1];
+  const authority = count(6);
+  const additional = authority + count(8);
+  const total = additional + count(10);
+  let off = 12;
+  for (let q = count(4); q > 0; q--) off = skipName(buf, off) + 4;
+  for (let r = 0; r < total; r++) {
+    off = skipName(buf, off);
+    if (off + 10 > buf.length) break;
+    const rrtype = count(off);
+    const end = off + 10 + count(off + 8);
+    if (end > buf.length) break;
+    if (rrtype !== 41) {
+      const old = readU32(buf, off + 4);
+      let ttl = old;
+      // MINIMUM is the last four octets of the SOA RDATA (see shapeTtlsWire).
+      if (rrtype === 6 && r >= authority && r < additional && end - (off + 10) >= 22) ttl = Math.min(ttl, readU32(buf, end - 4));
+      ttl = Math.max(0, ttl - age);
+      if (ttl !== old) writeU32(buf, off + 4, ttl);
+    }
+    off = end;
+  }
+  return buf;
+}
+
+/**
  * Apply the client TTL policy to a DNS wire response.
  *
- *   cap        Seconds the cached entry has left, or null for a fresh answer.
- *              A record is never given more than that, and never less than 1.
- *   floor      Minimum TTL of every record (MIN_CACHE_TTL_FLOOR). 0 passes
- *              the upstream TTLs through.
+ *   cap        Seconds the cached entry has left, at least 1, or null for a
+ *              fresh answer. A higher TTL is lowered to it; a lower one,
+ *              0 included, is kept.
+ *   floor      Minimum TTL of every record (MIN_CACHE_TTL_FLOOR), applied
+ *              after cap, so it may exceed it. 0 passes the upstream TTLs
+ *              through.
  *   negMin     Minimum negative-caching time (MIN_NEGATIVE_TTL). An SOA in the
  *              authority section has its TTL raised to it: RFC 2308 caches a
  *              negative answer for the lesser of that TTL and MINIMUM.
@@ -1843,7 +2037,7 @@ export function extractMinTtlWire(buf) {
     for (let r = 0; r < total; r++) {
       off = skipName(buf, off);
       if (off + 10 > buf.length) break;
-      const ttl = ((buf[off+4]<<24)|(buf[off+5]<<16)|(buf[off+6]<<8)|buf[off+7])>>>0;
+      const ttl = readU32(buf, off + 4);
       const rdlength = (buf[off + 8] << 8) | buf[off + 9];
       if (ttl < min) min = ttl;
       off += 10 + rdlength;

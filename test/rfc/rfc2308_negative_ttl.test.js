@@ -84,11 +84,11 @@ describe("negative answers follow MIN_NEGATIVE_TTL", () => {
     expect(authoritySoas(buf)).toEqual([{ ttl: 900, minimum: 900 }]);
   });
 
-  it("leaves the SOA as the domain owner set it with both settings at 0", async () => {
+  it("lowers the TTL to MINIMUM, and changes nothing else, with both settings at 0", async () => {
     globalThis.fetch = upstream(negative(3, 45, 30));
     const env = { MIN_CACHE_TTL_FLOOR: "0", MIN_NEGATIVE_TTL: "0" };
     const buf = await send(buildDnsQuery("missing.example.com", 1), env);
-    expect(authoritySoas(buf)).toEqual([{ ttl: 45, minimum: 30 }]);
+    expect(authoritySoas(buf)).toEqual([{ ttl: 30, minimum: 30 }]);
   });
 
   it("keeps an SOA longer than the minimum", async () => {

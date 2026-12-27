@@ -6,9 +6,9 @@
 // states, and the name-block key.
 
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { cacheLifetime, staleLifetime, putCache, cacheState, buildNameBlockKey, buildCacheKey, stripCacheBookkeeping } from "../../src/cache.js";
+import { cacheLifetime, staleLifetime, putCache, cacheState, buildNameBlockKey, buildCacheKey, jsonQuery, stripCacheBookkeeping } from "../../src/cache.js";
 import { getConfig, MAX_CACHE_LIFETIME_SECONDS } from "../../src/config.js";
-import { buildDnsQuery, buildDnsQueryWithDo, buildDnsResponse } from "../../src/dns.js";
+import { buildDnsQuery, buildDnsQueryWithDo, buildDnsResponse, buildJsonWireQuery } from "../../src/dns.js";
 import { makeFakeCache } from "../helpers/worker.js";
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -112,20 +112,32 @@ describe("putCache and cacheState", () => {
     stripCacheBookkeeping(h);
     expect([...h.keys()]).toEqual([]);
   });
+
+  it("never sends the headers the Cache API adds to a hit", () => {
+    // RFC 8484 Section 5.1: a client subtracts Age from the TTLs, which are
+    // already reduced by the time the entry spent in the cache.
+    const h = new Headers({ "Age": "120", "CF-Cache-Status": "HIT", "Content-Type": "application/dns-message" });
+    stripCacheBookkeeping(h);
+    expect([...h.keys()]).toEqual(["content-type"]);
+  });
 });
 
 describe("buildNameBlockKey", () => {
   const url = (q) => new URL(`https://w.example/dns-query${q}`);
+  const jsonWire = (q) => {
+    const { name, cd } = jsonQuery(url(q));
+    return buildJsonWireQuery(name, 1, cd);
+  };
 
   it("keys a name without its record type", async () => {
-    const a = buildNameBlockKey("000000", url(""), buildDnsQuery("Ads.Example", 1));
-    const mx = buildNameBlockKey("000000", url(""), buildDnsQuery("ads.example", 15));
+    const a = buildNameBlockKey("000000", buildDnsQuery("Ads.Example", 1));
+    const mx = buildNameBlockKey("000000", buildDnsQuery("ads.example", 15));
     expect(a.url).toBe("https://doh-cache.internal/000000/name/ads.example");
     expect(mx.url).toBe(a.url);
   });
 
   it("keeps it apart from every name+type key", async () => {
-    const block = buildNameBlockKey("000000", url(""), buildDnsQuery("ads.example", 1));
+    const block = buildNameBlockKey("000000", buildDnsQuery("ads.example", 1));
     const typed = await buildCacheKey("000000", url(""), buildDnsQuery("ads.example", 1), null);
     expect(block.url).not.toBe(typed.url);
   });
@@ -134,10 +146,10 @@ describe("buildNameBlockKey", () => {
     const cd = buildDnsQuery("ads.example", 1);
     cd[3] |= 0x10;
     const keys = [
-      buildNameBlockKey("000000", url(""), buildDnsQuery("ads.example", 1)),
-      buildNameBlockKey("abcdef", url(""), buildDnsQuery("ads.example", 1)),
-      buildNameBlockKey("000000", url(""), cd),
-      buildNameBlockKey("000000", url(""), buildDnsQuery("ads.example", 1), "192.0.2.0/24"),
+      buildNameBlockKey("000000", buildDnsQuery("ads.example", 1)),
+      buildNameBlockKey("abcdef", buildDnsQuery("ads.example", 1)),
+      buildNameBlockKey("000000", cd),
+      buildNameBlockKey("000000", buildDnsQuery("ads.example", 1), "192.0.2.0/24"),
     ].map(k => k.url);
     expect(new Set(keys).size).toBe(4);
   });
@@ -146,22 +158,36 @@ describe("buildNameBlockKey", () => {
     const cd = buildDnsQuery("ads.example", 1);
     cd[3] |= 0x10;
     const pairs = [
-      [buildNameBlockKey("000000", url(""), cd), buildNameBlockKey("000000", url(""), buildDnsQuery("ads.example!c1", 1))],
-      [buildNameBlockKey("000000", url(""), cd), buildNameBlockKey("000000", url("?name=ads.example!c1&type=A"), null)],
-      [buildNameBlockKey("000000", url(""), buildDnsQuery("ads.example", 1), "192.0.2.0/24"),
-       buildNameBlockKey("000000", url(""), buildDnsQuery("ads.example!e192.0.2.0/24", 1))],
+      [buildNameBlockKey("000000", cd), buildNameBlockKey("000000", buildDnsQuery("ads.example!c1", 1))],
+      [buildNameBlockKey("000000", cd), buildNameBlockKey("000000", jsonWire("?name=ads.example!c1&type=A"))],
+      [buildNameBlockKey("000000", buildDnsQuery("ads.example", 1), "192.0.2.0/24"),
+       buildNameBlockKey("000000", buildDnsQuery("ads.example!e192.0.2.0/24", 1))],
     ];
     for (const [real, forged] of pairs) expect(forged.url).not.toBe(real.url);
   });
 
   it("gives a JSON query the same key as a wire one", () => {
-    const json = buildNameBlockKey("000000", url("?name=ADS.example.&type=AAAA"), null);
-    expect(json.url).toBe(buildNameBlockKey("000000", url(""), buildDnsQueryWithDo("ads.example", 28)).url);
+    const json = buildNameBlockKey("000000", jsonWire("?name=ADS.example.&type=AAAA"));
+    expect(json.url).toBe(buildNameBlockKey("000000", buildDnsQueryWithDo("ads.example", 28)).url);
+  });
+
+  it("keys a JSON name as the wire name it stands for (RFC 1035 Section 5.1)", () => {
+    // JSON www\.bad.com has the labels "www.bad" and "com", like the wire name.
+    const label = (s) => [s.length, ...new TextEncoder().encode(s)];
+    const wire = new Uint8Array([
+      ...buildDnsQuery("a", 1).subarray(0, 12), ...label("www.bad"), ...label("com"), 0, 0, 1, 0, 1,
+    ]);
+    const key = (name) => buildNameBlockKey("000000", jsonWire(`?name=${encodeURIComponent(name)}&type=A`)).url;
+    const wireKey = buildNameBlockKey("000000", wire).url;
+    expect(key("www\\.bad.com")).toBe(wireKey);
+    expect(key("www\\046bad.com")).toBe(wireKey);
+    expect(key("www.bad.com")).not.toBe(wireKey);
+    expect(key("www\\\\.bad.com")).not.toBe(wireKey);
   });
 
   it("is null for a query the name+type key cannot describe", () => {
     const notify = buildDnsQuery("ads.example", 1);
     notify[2] |= 0x20; // opcode 4
-    expect(buildNameBlockKey("000000", url(""), notify)).toBeNull();
+    expect(buildNameBlockKey("000000", notify)).toBeNull();
   });
 });

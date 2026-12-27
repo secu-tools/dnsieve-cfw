@@ -91,6 +91,27 @@ describe("dotExchange", () => {
     expect(dot.calls[0].closed).toBe(true);
   });
 
+  // workerd: closing a socket that is still connecting, or in its TLS
+  // handshake, settles neither its write nor its read.
+  it.each([
+    ["the write (connecting, or in the TLS handshake)", { write: () => new Promise(() => {}) }],
+    ["the read", {}],
+  ])("ends %s when aborted, though closing the socket does not", async (_, sink) => {
+    let closed = false;
+    setSocketConnect(() => ({
+      readable: new ReadableStream({}),
+      writable: new WritableStream(sink),
+      close: async () => { closed = true; },
+    }));
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const outcome = dotExchange("dns.example", 853, new Uint8Array(12), ac.signal, 65535)
+      .then(() => "answered", () => "failed");
+    const late = new Promise(resolve => setTimeout(resolve, 1000, "pending"));
+    expect(await Promise.race([outcome, late])).toBe("failed");
+    expect(closed).toBe(true);
+  });
+
   it("does not connect when already aborted", async () => {
     const dot = fakeDot(() => new Uint8Array(12));
     setSocketConnect(dot.connect);
@@ -121,6 +142,16 @@ describe("queryServer over DoT", () => {
     expect(res.server).toBe("dot.example:853");
     expect(res.source).toBe("T");
     expect([res.raw[0], res.raw[1]]).toEqual([0, 0]);
+  });
+
+  it("connects to an IPv6 server with its address in brackets", async () => {
+    const v6 = getConfig({ UPSTREAM_SERVERS: JSON.stringify([{ name: "T", address: "[2001:db8::53]:853", protocol: "dot" }]) });
+    expect(v6.CONFIG_ERRORS).toEqual([]);
+    const dot = fakeDot(dotAnswer(ANSWER));
+    setSocketConnect(dot.connect);
+    const res = await queryServer(0, v6.UPSTREAMS[0], v6.UPSTREAMS[0].servers[0], req(), v6);
+    expect(res.ok).toBe(true);
+    expect(dot.calls[0].address).toEqual({ hostname: "[2001:db8::53]", port: 853 });
   });
 
   it("sends a random query ID, not the client's", async () => {

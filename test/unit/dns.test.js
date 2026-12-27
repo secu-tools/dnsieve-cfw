@@ -489,16 +489,16 @@ describe("parseRdata", () => {
     expect(parseRdata(buf, 0, 16, buf.length)).toBe(`"${text}"`);
   });
 
-  it("falls back to hex for unknown type", () => {
+  it("falls back to the generic form for unknown type", () => {
     const buf = new Uint8Array([0xde, 0xad]);
     const result = parseRdata(buf, 0, 9999, 2);
-    expect(result).toBe("dead");
+    expect(result).toBe("\\# 2 dead");
   });
 
-  it("falls back to hex when A record length is malformed", () => {
+  it("falls back to the generic form when A record length is malformed", () => {
     const buf = new Uint8Array([1, 2, 3]);
     const result = parseRdata(buf, 0, 1, 3);
-    expect(result).toBe("010203");
+    expect(result).toBe("\\# 3 010203");
   });
 });
 
@@ -689,10 +689,9 @@ describe("Security & Malformed Inputs", () => {
 
 describe("parseRdata - additional record types", () => {
   it("parses MX record (type 15)", () => {
-    // preference=10, exchange name pointer to offset 12
-    const buf = new Uint8Array([0x00, 0x0a, 0xc0, 0x0c]);
-    const result = parseRdata(buf, 0, 15, 4);
-    expect(result).toContain("10 ");
+    // The name "mx." at offset 0; preference=10, exchange name pointer to it
+    const buf = new Uint8Array([2, 0x6d, 0x78, 0, 0x00, 0x0a, 0xc0, 0x00]);
+    expect(parseRdata(buf, 4, 15, 4)).toBe("10 mx.");
   });
 
   it("parses multi-string TXT record", () => {
@@ -705,7 +704,7 @@ describe("parseRdata - additional record types", () => {
     buf[off++] = s2.length;
     for (let i = 0; i < s2.length; i++) buf[off++] = s2.charCodeAt(i);
     const result = parseRdata(buf, 0, 16, buf.length);
-    expect(result).toContain("helloworld");
+    expect(result).toBe('"hello" "world"');
   });
 
   it("parses AAAA record to colon-hex notation", () => {
@@ -717,13 +716,13 @@ describe("parseRdata - additional record types", () => {
       0x00, 0x00, 0x00, 0x01,
     ]);
     const result = parseRdata(ipv6, 0, 28, 16);
-    expect(result).toBe("2001:db8:0:0:0:0:0:1");
+    expect(result).toBe("2001:db8::1");
   });
 
-  it("returns hex for AAAA with wrong rdlength", () => {
+  it("returns the generic form for AAAA with wrong rdlength", () => {
     const buf = new Uint8Array([0x20, 0x01, 0x0d, 0xb8]);
     const result = parseRdata(buf, 0, 28, 4); // wrong rdlength for AAAA
-    expect(result).toMatch(/^[0-9a-f]+$/);
+    expect(result).toMatch(/^\\# \d+ [0-9a-f]+$/);
   });
 
   it("parses CNAME record (type 5)", () => {
@@ -1379,13 +1378,13 @@ describe("parseRdata - DNSSEC and security record types", () => {
     // keytag=12345 (0x3039), alg=8, digesttype=2, digest=aabbccdd
     const buf = new Uint8Array([0x30, 0x39, 0x08, 0x02, 0xaa, 0xbb, 0xcc, 0xdd]);
     const result = parseRdata(buf, 0, 43, 8);
-    expect(result).toBe("12345 8 2 aabbccdd");
+    expect(result).toBe("12345 8 2 AABBCCDD");
   });
 
-  it("parseRdata DS: returns hex for rdlength < 4", () => {
+  it("parseRdata DS: returns the generic form for rdlength < 4", () => {
     const buf = new Uint8Array([0x00, 0x01, 0x08]);
     const result = parseRdata(buf, 0, 43, 3);
-    expect(result).toMatch(/^[0-9a-f]+$/);
+    expect(result).toMatch(/^\\# \d+ [0-9a-f]+$/);
   });
 
   it("parses DNSKEY record (type 48) into 'flags proto alg key' form", () => {
@@ -1397,10 +1396,10 @@ describe("parseRdata - DNSSEC and security record types", () => {
     expect(result).toContain("3q2+7w==");
   });
 
-  it("parseRdata DNSKEY: returns hex for rdlength < 4", () => {
+  it("parseRdata DNSKEY: returns the generic form for rdlength < 4", () => {
     const buf = new Uint8Array([0x01, 0x01, 0x03]);
     const result = parseRdata(buf, 0, 48, 3);
-    expect(result).toMatch(/^[0-9a-f]+$/);
+    expect(result).toMatch(/^\\# \d+ [0-9a-f]+$/);
   });
 
   it("parses RRSIG record (type 46) into text form", () => {
@@ -1425,10 +1424,10 @@ describe("parseRdata - DNSSEC and security record types", () => {
     expect(result).toContain("4660 ");   // keytag = 0x1234 = 4660
   });
 
-  it("parseRdata RRSIG: returns hex for rdlength < 18", () => {
+  it("parseRdata RRSIG: returns the generic form for rdlength < 18", () => {
     const buf = new Uint8Array(10).fill(0);
     const result = parseRdata(buf, 0, 46, 10);
-    expect(result).toMatch(/^[0-9a-f]+$/);
+    expect(result).toMatch(/^\\# \d+ [0-9a-f]+$/);
   });
 
   it("parses NSEC record (type 47) into 'nextname types...' form", () => {
@@ -1461,10 +1460,10 @@ describe("parseRdata - DNSSEC and security record types", () => {
     expect(result).toContain("- ");  // empty salt
   });
 
-  it("parseRdata NSEC3: returns hex for rdlength < 5", () => {
+  it("parseRdata NSEC3: returns the generic form for rdlength < 5", () => {
     const buf = new Uint8Array([0x01, 0x00, 0x00]);
     const result = parseRdata(buf, 0, 50, 3);
-    expect(result).toMatch(/^[0-9a-f]+$/);
+    expect(result).toMatch(/^\\# \d+ [0-9a-f]+$/);
   });
 
   it("parses CAA record (type 257) into 'flags tag value' form", () => {
@@ -1492,10 +1491,10 @@ describe("parseRdata - DNSSEC and security record types", () => {
     expect(result).toBe(`0 issuewild "pki.goog"`);
   });
 
-  it("parseRdata CAA: returns hex for rdlength < 2", () => {
+  it("parseRdata CAA: returns the generic form for rdlength < 2", () => {
     const buf = new Uint8Array([0x80]);
     const result = parseRdata(buf, 0, 257, 1);
-    expect(result).toMatch(/^[0-9a-f]+$/);
+    expect(result).toMatch(/^\\# \d+ [0-9a-f]+$/);
   });
 });
 

@@ -60,7 +60,7 @@ describe("localAnswer", () => {
     const a = localAnswer(buildDnsQuery("localhost", 1), ALL);
     expect(json(a).Answer).toEqual([{ name: "localhost.", type: 1, TTL: LOCAL_TTL, data: "127.0.0.1" }]);
     const aaaa = localAnswer(buildDnsQuery("www.localhost", 28), ALL);
-    expect(json(aaaa).Answer).toEqual([{ name: "www.localhost.", type: 28, TTL: LOCAL_TTL, data: "0:0:0:0:0:0:0:1" }]);
+    expect(json(aaaa).Answer).toEqual([{ name: "www.localhost.", type: 28, TTL: LOCAL_TTL, data: "::1" }]);
   });
 
   it("answers ANY at localhost with both addresses", () => {

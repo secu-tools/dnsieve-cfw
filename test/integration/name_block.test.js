@@ -147,20 +147,20 @@ describe("what makes no name block", () => {
     await dispatch(post(buildDnsQuery("ads.example", 1)), { cache, env: { UPSTREAM_SERVERS: ONE, WORKER_BLOCKED_CACHE_TTL_SECONDS: "0" } });
     expect(cache.store.size).toBe(0);
   });
+});
 
-  it("a block that is not cacheable (another upstream failed before it)", async () => {
-    let n = 0;
-    globalThis.fetch = vi.fn(async (u, i) => {
-      if (n++ === 0) return new Response("down", { status: 503 });
-      await new Promise(r => setTimeout(r, 10));
-      return wireReplyResponse({ Answer: [{ name: "ads.example.", type: 1, TTL: 60, data: "0.0.0.0" }] }, sentQuery(u, i));
-    });
-    const cache = makeFakeCache();
-    const env = { UPSTREAM_SERVERS: JSON.stringify(["https://a.example/dns-query", { address: "https://b.example/dns-query", block_signals: ["null_ip"] }]) };
-    const { response } = await dispatch(post(buildDnsQuery("ads.example", 1)), { cache, env: { ...env, DEBUG: "true" } });
-    expect(response.headers.get("X-Blocked")).toBe("true");
-    expect(cache.store.size).toBe(0);
+it("a block found after another upstream failed makes one too", async () => {
+  let n = 0;
+  globalThis.fetch = vi.fn(async (u, i) => {
+    if (n++ === 0) return new Response("down", { status: 503 });
+    await new Promise(r => setTimeout(r, 10));
+    return wireReplyResponse({ Answer: [{ name: "ads.example.", type: 1, TTL: 60, data: "0.0.0.0" }] }, sentQuery(u, i));
   });
+  const cache = makeFakeCache();
+  const env = { UPSTREAM_SERVERS: JSON.stringify(["https://a.example/dns-query", { address: "https://b.example/dns-query", block_signals: ["null_ip"] }]) };
+  const { response } = await dispatch(post(buildDnsQuery("ads.example", 1)), { cache, env: { ...env, DEBUG: "true" } });
+  expect(response.headers.get("X-Blocked")).toBe("true");
+  expect(cache.nameKeys()).toHaveLength(1);
 });
 
 describe("lifting a name block", () => {

@@ -20,7 +20,7 @@
 // In every section an RRSIG is kept with the RRset it covers, so a validating
 // client can still validate what is left. The OPT record is untouched.
 
-import { keyLabel, nameLabels, questionInfo } from "./dns.js";
+import { keyLabel, nameLabels, questionInfo, wireLabels } from "./dns.js";
 
 // The most names of a CNAME/DNAME chain followed. Resolvers give up far sooner
 // (most after 8 to 16 links), so a longer chain only comes from a broken or
@@ -280,13 +280,6 @@ const NAME_LAYOUTS = new Map([
   [26, [2, "n", "n"]],     // PX
   [33, [6, "n"]],          // SRV
 ]);
-
-function wireLabels(labels) {
-  const out = [];
-  for (const l of labels) out.push(l.length, ...l);
-  out.push(0);
-  return out;
-}
 
 // The RDATA of rr with every name written out in full.
 function expandRdata(buf, rr) {

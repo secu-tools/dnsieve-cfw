@@ -30,7 +30,8 @@ export function setSocketConnect(fn) {
 /**
  * Send one DNS message over TLS and read the reply.
  *
- * @param {string} host - Server host name or address
+ * @param {string} host - Server host name or address; an IPv6 address in
+ *   brackets, as connect() cannot reach a bare one
  * @param {number} port
  * @param {Uint8Array} query - DNS message
  * @param {AbortSignal} signal - Aborts the exchange (timeout)
@@ -41,15 +42,19 @@ export async function dotExchange(host, port, query, signal, maxBytes) {
   if (signal.aborted) throw new Error("aborted");
   const socket = socketConnect({ hostname: host, port }, { secureTransport: "on", allowHalfOpen: false });
   const close = () => { try { socket.close().catch(() => {}); } catch { /* already closed */ } };
-  const onAbort = () => close();
+  // Closing a socket that is still connecting, or in its TLS handshake, does
+  // not end the write waiting for it, so the timeout ends each wait itself.
+  let onAbort;
+  const aborted = new Promise((_, reject) => { onAbort = () => reject(new Error("aborted")); });
   signal.addEventListener("abort", onAbort);
+  const orAbort = (step) => Promise.race([step, aborted]);
   try {
     const framed = new Uint8Array(2 + query.length);
     framed[0] = (query.length >> 8) & 0xff;
     framed[1] = query.length & 0xff;
     framed.set(query, 2);
     const writer = socket.writable.getWriter();
-    await writer.write(framed);
+    await orAbort(writer.write(framed));
     writer.releaseLock();
 
     const reader = socket.readable.getReader();
@@ -57,8 +62,7 @@ export async function dotExchange(host, port, query, signal, maxBytes) {
     let total = 0;
     let need = -1;
     for (;;) {
-      if (signal.aborted) throw new Error("aborted");
-      const { done, value } = await reader.read();
+      const { done, value } = await orAbort(reader.read());
       if (done) break;
       chunks.push(value);
       total += value.byteLength;
@@ -77,7 +81,8 @@ export async function dotExchange(host, port, query, signal, maxBytes) {
   }
 }
 
-function concat(chunks, total) {
+// The chunks of a stream, total bytes in all, as one array.
+export function concat(chunks, total) {
   if (chunks.length === 1) return chunks[0];
   const out = new Uint8Array(total);
   let w = 0;

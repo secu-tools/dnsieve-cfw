@@ -7,7 +7,9 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { handleRequest } from "../../src/handler.js";
-import { buildDnsQuery } from "../../src/dns.js";
+import { buildDnsQuery, wireToJson } from "../../src/dns.js";
+import { makeFakeCache, dispatch, wirePost, bodyBytes } from "../helpers/worker.js";
+import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
 
 function fakeCtx() {
   return { waitUntil: () => {} };
@@ -174,5 +176,42 @@ describe("All upstreams failed - RFC 8484 s4.2.1 SERVFAIL response", () => {
     const resp = await handleRequest(req, env, fakeCtx());
     expect(resp.status).toBe(200);
     expect(resp.headers.get("vary")).toBe("Accept");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A failing edge cache
+// ---------------------------------------------------------------------------
+
+describe("Edge cache read fails", () => {
+  const env = { UPSTREAM_SERVERS: JSON.stringify(["https://u1.example.com/dns-query"]) };
+  const failingCache = () => Object.assign(makeFakeCache(), {
+    match: vi.fn(async () => { throw new Error("cache unavailable"); }),
+  });
+
+  let originalFetch;
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (u, i) => wireReplyResponse({
+      Status: 0, Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "192.0.2.1" }],
+    }, sentQuery(u, i)));
+  });
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
+  it("answers a wire query from the upstreams", async () => {
+    const cache = failingCache();
+    const { response } = await dispatch(wirePost(buildDnsQuery("example.com", 1)), { cache, env });
+    expect(cache.match).toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(wireToJson(await bodyBytes(response)).Answer[0].data).toBe("192.0.2.1");
+  });
+
+  it("answers a JSON query from the upstreams", async () => {
+    const cache = failingCache();
+    const req = new Request("https://w.example/dns-query?name=example.com&type=A");
+    const { response } = await dispatch(req, { cache, env });
+    expect(cache.match).toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect((await response.json()).Answer[0].data).toBe("192.0.2.1");
   });
 });

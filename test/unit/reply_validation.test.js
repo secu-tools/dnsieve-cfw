@@ -257,6 +257,10 @@ describe("buildErrorResponse", () => {
 // queryUpstream
 // ---------------------------------------------------------------------------
 
+// An OPT record holding one COOKIE option.
+const cookieOpt = (cookie, extRcode = 0) => new Uint8Array([0, 0x00, 0x29, 0x10, 0x00, extRcode, 0, 0, 0, 0, 4 + cookie.length,
+  0x00, 0x0a, 0x00, cookie.length, ...cookie]);
+
 describe("queryUpstream validates replies", () => {
   const url = "https://u.example.com/dns-query";
   const cfg = getConfig({});
@@ -305,16 +309,14 @@ describe("queryUpstream validates replies", () => {
     // reply carries the server cookie to retry with.
     const resp = buildDnsResponse("example.com", "1.2.3.4");
     resp[3] = (resp[3] & 0xf0) | 7;
-    const cookie = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-    const opt = new Uint8Array([0, 0x00, 0x29, 0x10, 0x00, 1, 0, 0, 0, 0, 4 + cookie.length,
-      0x00, 0x0a, 0x00, cookie.length, ...cookie]);
-    globalThis.fetch = vi.fn(async () => wireResp(withOpt(resp, opt)));
+    const server = [9, 10, 11, 12, 13, 14, 15, 16];
+    globalThis.fetch = vi.fn(async () => wireResp(withOpt(resp, cookieOpt([...COOKIE_STORE.get(url).client, ...server], 1))));
 
     const r = await queryUpstream(0, url, "POST", new URL("https://w.example.com/dns-query"),
       buildDnsQuery("example.com", 1), false, cfg);
 
     expect(r.ok).toBe(false);
-    expect(Array.from(COOKIE_STORE.get(url).server)).toEqual(cookie.slice(8));
+    expect(Array.from(COOKIE_STORE.get(url).server)).toEqual(server);
 
     // The retry carries the proxy's client cookie followed by the learned
     // server cookie (RFC 7873 Section 5.3).
@@ -326,8 +328,47 @@ describe("queryUpstream validates replies", () => {
     expect(optData[1]).toBe(10); // option code COOKIE
     expect(optData[3]).toBe(16); // 8-byte client + 8-byte server cookie
     expect(Array.from(optData.subarray(4, 12))).toEqual(Array.from(COOKIE_STORE.get(url).client));
-    expect(Array.from(optData.subarray(12, 20))).toEqual(cookie.slice(8));
+    expect(Array.from(optData.subarray(12, 20))).toEqual(server);
     expect(optData[21]).toBe(12); // then the upstream Padding option (RFC 8467)
+  });
+
+  // RFC 7873 Section 5.3: a reply with another client cookie must be
+  // discarded, and its server cookie not stored.
+  const other = [1, 2, 3, 4, 5, 6, 7, 8];
+  it.each([
+    ["another client cookie", () => other],
+    ["another client cookie and a server cookie", () => [...other, ...other]],
+    ["a short cookie", (sent) => sent.slice(0, 4)],
+    ["an empty cookie", () => []],
+  ])("discards a reply with %s", async (_l, cookie) => {
+    globalThis.fetch = vi.fn(async () => wireResp(withOpt(
+      buildDnsResponse("example.com", "1.2.3.4"), cookieOpt(cookie([...COOKIE_STORE.get(url).client])))));
+    const r = await queryUpstream(0, url, "POST", new URL("https://w.example.com/dns-query"),
+      buildDnsQuery("example.com", 1), false, cfg);
+    expect(r).toEqual({ index: 0, ok: false });
+    expect(COOKIE_STORE.get(url).server).toBeNull();
+  });
+
+  it.each([
+    ["the client cookie alone", () => [...COOKIE_STORE.get(url).client]],
+    ["the client cookie and a server cookie", () => [...COOKIE_STORE.get(url).client, ...other]],
+    ["no cookie", () => null],
+  ])("accepts a reply with %s", async (_l, cookie) => {
+    globalThis.fetch = vi.fn(async () => {
+      const resp = buildDnsResponse("example.com", "1.2.3.4");
+      const c = cookie();
+      return wireResp(c ? withOpt(resp, cookieOpt(c)) : resp);
+    });
+    const r = await queryUpstream(0, url, "POST", new URL("https://w.example.com/dns-query"),
+      buildDnsQuery("example.com", 1), false, cfg);
+    expect(r.ok).toBe(true);
+  });
+
+  it("does not check cookies in strip mode, which sends none", async () => {
+    globalThis.fetch = vi.fn(async () => wireResp(withOpt(buildDnsResponse("example.com", "1.2.3.4"), cookieOpt(other))));
+    const r = await queryUpstream(0, url, "POST", new URL("https://w.example.com/dns-query"),
+      buildDnsQuery("example.com", 1), false, getConfig({ PRIVACY_COOKIES_MODE: "strip" }));
+    expect(r.ok).toBe(true);
   });
 });
 

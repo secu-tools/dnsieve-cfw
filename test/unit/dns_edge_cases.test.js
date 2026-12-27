@@ -31,7 +31,6 @@ import { wireReply } from "../helpers/wire.js";
 // test/helpers/wire.js); upstream replies are always wire format.
 const inspectAnswer = (json, signals = null) =>
   inspectWireResponse(wireReply(json, buildDnsQueryWithDo("example.com", 1, 0, true)), signals);
-const jsonServfail = (json) => inspectAnswer(json).servfail;
 const jsonBlocked = (json) => inspectAnswer(json).blocked;
 
 // ---------------------------------------------------------------------------
@@ -308,14 +307,6 @@ describe("isBlockedOrNxdomain - edge cases", () => {
   it("returns false for SERVFAIL", () => {
     expect(jsonBlocked({ Status: 2 })).toBe(false);
   });
-
-  it("isServerFailure returns true for Status=2", () => {
-    expect(jsonServfail({ Status: 2 })).toBe(true);
-  });
-
-  it("isServerFailure returns false for Status=0", () => {
-    expect(jsonServfail({ Status: 0 })).toBe(false);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -323,10 +314,6 @@ describe("isBlockedOrNxdomain - edge cases", () => {
 // ---------------------------------------------------------------------------
 
 describe("buildEcsOption - edge cases", () => {
-  it("returns null for empty string", () => {
-    expect(buildEcsOption("")).toBeNull();
-  });
-
   it("returns null for null", () => {
     expect(buildEcsOption(null)).toBeNull();
   });
@@ -383,10 +370,6 @@ describe("toASCII - edge cases", () => {
     expect(toASCII("EXAMPLE.COM")).toBe("example.com");
   });
 
-  it("handles root label", () => {
-    expect(toASCII(".")).toBe(".");
-  });
-
   it("handles empty string", () => {
     expect(toASCII("")).toBe("");
   });
@@ -403,14 +386,6 @@ describe("toASCII - edge cases", () => {
 // ---------------------------------------------------------------------------
 
 describe("normalizeType - edge cases", () => {
-  it("defaults to A for empty input", () => {
-    expect(normalizeType("")).toBe("A");
-  });
-
-  it("defaults to A for null", () => {
-    expect(normalizeType(null)).toBe("A");
-  });
-
   it("normalizes known type names", () => {
     expect(normalizeType("a")).toBe("A");
     expect(normalizeType("aaaa")).toBe("AAAA");

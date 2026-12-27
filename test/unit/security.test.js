@@ -5,15 +5,24 @@
 // Security-focused tests covering CORS on error responses, internal error
 // suppression, content-type case sensitivity, and input validation.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { handleRequest } from "../../src/handler.js";
 import { buildDnsQuery } from "../../src/dns.js";
 import { getConfig } from "../../src/config.js";
-import worker from "../../src/index.js";
+import { wireReplyResponse, sentQuery } from "../helpers/wire.js";
 
 // Fake execution context for handler calls
 function fakeCtx() {
   return { waitUntil: () => {} };
+}
+
+const originalFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = originalFetch; });
+
+// Gives every upstream the answer 192.0.2.1.
+function mockUpstreams() {
+  globalThis.fetch = async (url, init) => wireReplyResponse(
+    { Answer: [{ name: "example.com.", type: 1, TTL: 300, data: "192.0.2.1" }] }, sentQuery(url, init));
 }
 
 // ---------------------------------------------------------------------------
@@ -60,6 +69,25 @@ describe("CORS on error responses", () => {
     expect(resp.headers.get("access-control-allow-origin")).toBe("*");
   });
 
+  it("413 stops reading a POST body at the size limit", async () => {
+    // A streamed body declares no Content-Length, so only reading bounds it.
+    const CHUNK = 16384, CHUNKS = 640; // 10 MB
+    let pulled = 0;
+    const body = new ReadableStream({
+      pull(c) {
+        if (pulled === CHUNKS) return c.close();
+        pulled++;
+        c.enqueue(new Uint8Array(CHUNK));
+      },
+    });
+    const req = new Request("https://worker.example.com/dns-query", {
+      method: "POST", headers: { "Content-Type": "application/dns-message" }, body, duplex: "half",
+    });
+    const resp = await handleRequest(req, {}, fakeCtx());
+    expect(resp.status).toBe(413);
+    expect(pulled).toBeLessThan(20);
+  });
+
   it("400 too-short POST includes CORS header", async () => {
     const shortBody = new Uint8Array(5);
     const req = new Request("https://worker.example.com/dns-query", {
@@ -72,29 +100,21 @@ describe("CORS on error responses", () => {
     expect(resp.headers.get("access-control-allow-origin")).toBe("*");
   });
 
-  it("500 internal error includes CORS header", async () => {
-    const req = new Request("https://worker.example.com/dns-query?name=example.com&type=A");
-    const resp = await worker.fetch(req, {}, { waitUntil: () => {} });
-    // This may be 200 or 502 depending on upstream availability, but
-    // let's test the actual 500 path via the entrypoint
-    // We can't easily force a throw from here, so just verify format
-    expect(resp.headers.get("access-control-allow-origin")).toBe("*");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Internal error details suppression
-// ---------------------------------------------------------------------------
-
-describe("Internal error detail suppression", () => {
-  it("500 response body does not contain 'detail' field", async () => {
-    // Force an error by mocking - import the entrypoint that swallows errors
-    const fakeReq = new Request("https://worker.example.com/dns-query?name=x&type=A");
-    // The entrypoint normally returns proper responses; verify no 'detail' on errors
-    // by checking the error path JSON schema
-    const errorBody = JSON.stringify({ error: "Internal worker error" });
-    const parsed = JSON.parse(errorBody);
-    expect(parsed).not.toHaveProperty("detail");
+  it("500 internal error includes CORS header and no details", async () => {
+    vi.resetModules();
+    vi.doMock("../../src/handler.js", () => ({
+      handleRequest: async () => { throw new Error("secret detail"); },
+    }));
+    try {
+      const worker = (await import("../../src/index.js")).default;
+      const resp = await worker.fetch(new Request("https://worker.example.com/dns-query?name=example.com&type=A"), {}, fakeCtx());
+      expect(resp.status).toBe(500);
+      expect(resp.headers.get("access-control-allow-origin")).toBe("*");
+      expect(await resp.json()).toEqual({ error: "Internal worker error" });
+    } finally {
+      vi.doUnmock("../../src/handler.js");
+      vi.resetModules();
+    }
   });
 });
 
@@ -104,6 +124,7 @@ describe("Internal error detail suppression", () => {
 
 describe("Content-Type case insensitivity", () => {
   it("POST with uppercase Content-Type is accepted", async () => {
+    mockUpstreams();
     const body = buildDnsQuery("example.com", 1);
     const req = new Request("https://worker.example.com/dns-query", {
       method: "POST",
@@ -111,11 +132,11 @@ describe("Content-Type case insensitivity", () => {
       body: body,
     });
     const resp = await handleRequest(req, {}, fakeCtx());
-    // Should not return 415 (Unsupported Media Type)
-    expect(resp.status).not.toBe(415);
+    expect(resp.status).toBe(200);
   });
 
   it("POST with mixed-case Content-Type is accepted", async () => {
+    mockUpstreams();
     const body = buildDnsQuery("example.com", 1);
     const req = new Request("https://worker.example.com/dns-query", {
       method: "POST",
@@ -123,10 +144,11 @@ describe("Content-Type case insensitivity", () => {
       body: body,
     });
     const resp = await handleRequest(req, {}, fakeCtx());
-    expect(resp.status).not.toBe(415);
+    expect(resp.status).toBe(200);
   });
 
   it("POST with charset and mixed case is accepted", async () => {
+    mockUpstreams();
     const body = buildDnsQuery("example.com", 1);
     const req = new Request("https://worker.example.com/dns-query", {
       method: "POST",
@@ -134,7 +156,7 @@ describe("Content-Type case insensitivity", () => {
       body: body,
     });
     const resp = await handleRequest(req, {}, fakeCtx());
-    expect(resp.status).not.toBe(415);
+    expect(resp.status).toBe(200);
   });
 });
 
@@ -160,6 +182,7 @@ describe("Wire GET oversized payload rejection", () => {
   });
 
   it("accepts wire GET within size limit", async () => {
+    mockUpstreams();
     const query = buildDnsQuery("example.com", 1);
     let b64 = "";
     for (let i = 0; i < query.length; i++) b64 += String.fromCharCode(query[i]);
@@ -167,7 +190,6 @@ describe("Wire GET oversized payload rejection", () => {
 
     const req = new Request(`https://worker.example.com/dns-query?dns=${encoded}`, { method: "GET" });
     const resp = await handleRequest(req, {}, fakeCtx());
-    // Should not be 413; could be 502 (no real upstream) but not rejected for size
-    expect(resp.status).not.toBe(413);
+    expect(resp.status).toBe(200);
   });
 });

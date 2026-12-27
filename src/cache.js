@@ -25,7 +25,7 @@
 //     built from that same reading.
 // DNS transaction ID is always 0 in cached messages (RFC 8484 SS.4.1).
 
-import { asciiLower, toASCII, normalizeType, stripBase64Padding, extractMinTtlWire, extractMinTtl, wireQueryKey, extractHeaderFlags, base64urlToBytes, bytesToHex } from "./dns.js";
+import { asciiLower, normalizeType, stripBase64Padding, extractMinTtlWire, extractMinTtl, wireQueryKey, extractHeaderFlags, base64urlToBytes, bytesToHex, presentName, ASCII_RE } from "./dns.js";
 import {
   WORKER_CACHE_TTL_SECONDS,
   WORKER_BLOCKED_CACHE_TTL_SECONDS,
@@ -33,48 +33,82 @@ import {
   CACHE_RENEW_PERCENT,
 } from "./config.js";
 
-// Canonical form of a JSON ?name= value: no trailing dot, IDNs as punycode.
-// jsonQuery forwards this exact string upstream, so the key and the query
-// always name the same domain whatever the upstream does with Unicode.
-//
-// toASCII resolves IDNs via URL parsing, which truncates at "/", "?", "#" and
-// discards everything before "@" -- so distinct DNS names could map onto one
-// key. A label may legally contain any octet, so anything that does not round
-// trip is kept verbatim (ASCII case aside) rather than being silently rewritten.
-function canonicalJsonName(rawName) {
-  const stripped = rawName.replace(/\.$/, "") || ".";
-  if (/[/?#@%\\:]/.test(stripped)) return asciiLower(stripped);
-  const folded = toASCII(stripped);
-  return isLosslessFold(stripped, folded) ? folded : asciiLower(stripped);
+// The most UTF-16 units read of a Unicode ?name=: 253 characters of 4 octets.
+const MAX_UNICODE_NAME = 253 * 4;
+
+// The most UTF-16 units in a mapped label that fits in 63 octets: its A-label has
+// at least one octet for each character.
+const MAX_MAPPED_LABEL = 63 * 2;
+
+// The characters that separate labels (UTS 46 Section 2.3).
+const LABEL_SEPARATORS = /[.\u3002\uff0e\uff61]/;
+
+// Characters IDNA 2008 does not allow in a U-label (DISALLOWED, RFC 5892
+// Section 3) once the label is mapped. The first set is those outside its
+// letters, digits, marks and exceptions; the second those it takes out again:
+// more exceptions, conjoining Hangul Jamo and the ignorable blocks. The URL
+// parser checks the context of the two joiners (U+200C, U+200D).
+const DISALLOWED = new RegExp(
+  "[^-0-9A-Za-z\\p{L}\\p{Mn}\\p{Mc}\\p{Nd}\\u200c\\u200d" +
+  "\\u00b7\\u0375\\u05f3\\u05f4\\u06fd\\u06fe\\u0f0b\\u3007\\u30fb]" +
+  "|[\\u0640\\u07fa\\u302e\\u302f\\u3031-\\u3035\\u303b" +
+  "\\u1100-\\u11ff\\ua960-\\ua97f\\ud7b0-\\ud7ff" +
+  "\\u20d0-\\u20ff\\u{1d100}-\\u{1d24f}]", "u");
+
+// Characters the mapping removes, or the URL parser rejects.
+const IGNORED = /(?![\u200c\u200d])\p{Default_Ignorable_Code_Point}/gu;
+
+// A right-to-left character (Bidi_Class R or AL): the letters of those scripts,
+// and the digits and punctuation in that class.
+const RTL = "(?:(?=[\\u0590-\\u08ff\\ufb1d-\\ufdff\\ufe70-\\ufeff" +
+  "\\u{10800}-\\u{10fff}\\u{1e800}-\\u{1efff}])\\p{L}" +
+  "|[\\u05f3\\u05f4\\u06fd\\u06fe\\u07c0-\\u07c9\\u{1e950}-\\u{1e959}])";
+
+// European (EN) and Arabic (AN) digits.
+const EN = "[0-9\\u06f0-\\u06f9]", AN = "[\\u0660-\\u0669\\u{10d30}-\\u{10d39}\\u{10d40}-\\u{10d49}]";
+
+// The Bidi rule for a label with a right-to-left character or an Arabic digit
+// (RFC 5893 Section 2): it starts with the former, has no left-to-right letter,
+// does not mix the two kinds of digit, and ends in a right-to-left character or
+// a digit, then any marks.
+const BIDI_RE = new RegExp(`${RTL}|${AN}`, "u");
+const BIDI_LABEL = new RegExp(
+  `^(?=${RTL})(?!.*${EN}.*${AN})(?!.*${AN}.*${EN})` +
+  `(?:${RTL}|[^\\p{L}\\p{Mc}])*(?:${RTL}|\\p{Nd})\\p{Mn}*$`, "u");
+
+// A JSON ?name= value as replies show it: the client's own ASCII case, escapes
+// in one form, a trailing dot. A name with Unicode characters is in lower case,
+// its IDNs in A-label ("xn--") form (RFC 5891 Section 3.1). Null when the name
+// is not valid, or has a label that must not be looked up (Section 5.4).
+function shownJsonName(rawName) {
+  if (ASCII_RE.test(rawName)) return presentName(rawName);
+  if (rawName.length > MAX_UNICODE_NAME) return null;
+  const labels = rawName.split(LABEL_SEPARATORS).map(aLabel);
+  return labels.includes(null) ? null : presentName(asciiLower(labels.join(".")));
 }
 
-// True when `folded` is a faithful IDNA encoding of `name` rather than a lossy
-// rewrite of it.
-//
-// toASCII runs the name through URL parsing, and UTS-46 mapping is many-to-one:
-// it deletes ignorable code points (U+00AD, U+200B, U+FEFF ...) and maps
-// compatibility forms (U+3002, U+FF0E) onto ".". Those are distinct DNS names,
-// so folding them together would answer a query for one with the other's
-// records -- and cache that answer under the other's key.
-//
-// A genuine IDN label always comes back punycode-encoded, so require that: same
-// label count, and each label either unchanged ASCII or an "xn--" encoding.
-// Anything else is keyed verbatim.
-function isLosslessFold(name, folded) {
-  const a = name.split(".");
-  const b = folded.split(".");
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (ASCII_LABEL_RE.test(a[i])) {
-      if (b[i] !== a[i].toLowerCase()) return false;
-    } else if (!b[i].startsWith("xn--")) {
-      return false;
-    }
+// A label in ASCII: itself, or the A-label of a Unicode label; null when RFC
+// 5891 Section 5.4 rejects that. The URL parser maps and encodes it (UTS 46),
+// and checks the joiners. UTS 46 allows more characters than IDNA 2008, and "--"
+// in the third and fourth positions, so those are checked here. So are a leading
+// mark and direction, for characters newer than the URL parser's tables. The
+// ".x" keeps a label of digits from being read as an IPv4 address.
+function aLabel(label) {
+  if (ASCII_RE.test(label)) return label;
+  const mapped = label.normalize("NFKC").toLowerCase().normalize("NFKC")
+    .replace(IGNORED, "").replace(/\u0345/g, "\u03b9"); // a mark that maps to a letter
+  if (mapped.length > MAX_MAPPED_LABEL) return null;
+  if (DISALLOWED.test(mapped) || /^\p{M}/u.test(mapped)) return null;
+  if (BIDI_RE.test(mapped) && !BIDI_LABEL.test(mapped)) return null;
+  let ascii;
+  try {
+    ascii = new URL(`https://${label}.x`).hostname.slice(0, -2);
+  } catch {
+    return null;
   }
-  return true;
+  if (ascii.startsWith("xn--") && /^..--/u.test(mapped)) return null;
+  return ascii || null;
 }
-
-const ASCII_LABEL_RE = /^[\x00-\x7f]*$/;
 
 // Builds the cache key for a canonical name and type. Both segments are
 // percent-encoded: JSON clients supply them as arbitrary strings, and a raw "/"
@@ -108,14 +142,19 @@ function isJsonFlagSet(value) {
  * all built from it, so no spelling of a parameter -- a repeated key, "true"
  * for "1", a Unicode name, "1abc" as a type -- can mean one thing to the key
  * and another upstream. Repeated parameters resolve to their first occurrence.
+ * name is in lower case without a trailing dot, and is what the upstreams are
+ * asked; shown is the name as this client's replies spell it. Both are null when
+ * the name is not valid.
  *
  * @param {URL} url
- * @returns {{ name: string, type: string, cd: boolean, do: boolean }}
+ * @returns {{ name: string|null, shown: string|null, type: string, cd: boolean, do: boolean }}
  */
 export function jsonQuery(url) {
   const p = url.searchParams;
+  const shown = shownJsonName(p.get("name") ?? ".");
   return {
-    name: canonicalJsonName(p.get("name") || "."),
+    name: shown === "." ? shown : shown && asciiLower(shown.slice(0, -1)),
+    shown,
     type: normalizeType(p.get("type")),
     cd: isJsonFlagSet(p.get("cd")),
     do: isJsonFlagSet(p.get("do")),
@@ -242,19 +281,26 @@ export function staleLifetime(result, isBlocked, cfg) {
 
 // Writes a response clone to the edge cache, fresh for ttl seconds and kept
 // staleFor seconds longer for serve-stale. A zero lifetime means do not cache:
-// the write is skipped.
+// an older entry is removed, as this response has taken its place. Resolves to
+// whether the cache did as asked; having nothing to remove is no failure.
 export async function putCache(cache, key, response, ttl, staleFor = 0) {
   const wTtl = Math.floor(ttl);
-  if (!(wTtl > 0)) return;
   const stale = Math.max(0, Math.floor(staleFor) || 0);
   try {
+    if (!(wTtl > 0)) {
+      await cache.delete(key);
+      return true;
+    }
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", `public, max-age=${wTtl + stale}`);
     headers.set("X-Worker-Cache-TTL", String(wTtl));
     headers.set("X-Cache-Inserted-At", String(Math.floor(Date.now() / 1000)));
     if (stale) headers.set("X-Worker-Stale-TTL", String(stale));
     await cache.put(key, new Response(response.body, { status: response.status, headers }));
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // The age and worker TTL of a cached entry, from the bookkeeping headers
@@ -301,8 +347,8 @@ export function shouldRenewCache(response, cfg) {
 
 /**
  * Seconds a cached entry has left (X-Worker-Cache-TTL minus its age), at
- * least 1, or null for a response that did not come from the edge cache. A
- * client is never given a record TTL above it.
+ * least 1, or null for a response that did not come from the edge cache. Record
+ * TTLs are lowered to it before the client minimums apply (see shapeTtlsWire).
  *
  * @param {Headers} headers
  * @returns {number|null}
@@ -312,13 +358,18 @@ export function cacheTimeLeft(headers) {
   return clock ? Math.max(1, clock.total - Math.max(0, clock.age)) : null;
 }
 
-// Removes the bookkeeping headers putCache adds. They describe the edge cache,
-// which is shared by every client on a profile, so an insertion timestamp would
-// reveal when somebody else first looked up that domain.
+// Removes the bookkeeping headers putCache adds, and those the edge cache adds
+// to a hit. They describe the edge cache, which is shared by every client on a
+// profile, so an insertion timestamp would reveal when somebody else first
+// looked up that domain. Age would also be counted twice: a DoH client takes it
+// off the TTLs (RFC 8484 Section 5.1), which are already capped at the time the
+// entry has left.
 export function stripCacheBookkeeping(headers) {
   headers.delete("X-Cache-Inserted-At");
   headers.delete("X-Worker-Cache-TTL");
   headers.delete("X-Worker-Stale-TTL");
+  headers.delete("Age");
+  headers.delete("CF-Cache-Status");
 }
 
 /**
@@ -328,31 +379,20 @@ export function stripCacheBookkeeping(headers) {
  * part in name blocks.
  *
  * @param {string} profileId
- * @param {URL} url
- * @param {Uint8Array|null} wire - The client's wire query, or null for JSON
+ * @param {Uint8Array} query - The query in wire form
  * @param {string|null} ecsSubnet
  * @returns {Request|null}
  */
-export function buildNameBlockKey(profileId, url, wire, ecsSubnet = null) {
-  let name;
-  let cd;
-  if (wire) {
-    const meta = wireQueryKey(wire);
-    const flags = extractHeaderFlags(wire);
-    if (!meta || !flags || flags.opcode !== 0) return null;
-    name = meta.name;
-    cd = flags.cd;
-  } else {
-    const q = jsonQuery(url);
-    name = q.name;
-    cd = q.cd;
-  }
+export function buildNameBlockKey(profileId, query, ecsSubnet = null) {
+  const meta = wireQueryKey(query);
+  const flags = extractHeaderFlags(query);
+  if (!meta || !flags || flags.opcode !== 0) return null;
   // "!" starts the suffixes, and encodeURIComponent leaves it as is: escaped
   // in the name, so a name such as "a.com!c1" cannot share the key of "a.com"
   // with CD=1 and lift that partition's block.
-  const nameSegment = encodeURIComponent(name).replaceAll("!", "%21");
+  const nameSegment = encodeURIComponent(meta.name).replaceAll("!", "%21");
   return new Request(
-    `https://doh-cache.internal/${profileId}/name/${nameSegment}${cd ? "!c1" : ""}${ecsVariant(ecsSubnet)}`,
+    `https://doh-cache.internal/${profileId}/name/${nameSegment}${flags.cd ? "!c1" : ""}${ecsVariant(ecsSubnet)}`,
     { method: "GET" }
   );
 }

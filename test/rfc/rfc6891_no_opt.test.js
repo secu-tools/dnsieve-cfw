@@ -15,8 +15,7 @@ import {
   buildDnsQuery,
   buildDnsQueryWithDo,
   buildDnsResponse,
-  hasOptRecord,
-  stripOptRecord,
+  parseOpt,
   wireToJson,
 } from "../../src/dns.js";
 import { inspectWireResponse, parseBlockSignals } from "../../src/signals.js";
@@ -61,7 +60,7 @@ describe("RFC 6891 Section 7: no OPT record for a client that sent none", () => 
     globalThis.fetch = upstream("1.2.3.4");
     const buf = await body((await dispatch(post(plainQuery()), { env: { UPSTREAM_SERVERS: ONE } })).response);
     expect(arcount(buf)).toBe(0);
-    expect(hasOptRecord(buf)).toBe(false);
+    expect(parseOpt(buf)).toBeNull();
     expect(wireToJson(buf).Answer[0].data).toBe("1.2.3.4");
     expect((buf[0] << 8) | buf[1]).toBe(0x1234);
   });
@@ -87,7 +86,7 @@ describe("RFC 6891 Section 7: no OPT record for a client that sent none", () => 
     globalThis.fetch = upstream("0.0.0.0");
     const buf = await body((await dispatch(post(ednsQuery()), { env: { UPSTREAM_SERVERS: ONE, BLOCKING_EDE_CODE: "15" } })).response);
     expect(arcount(buf)).toBe(1);
-    expect(hasOptRecord(buf)).toBe(true);
+    expect(parseOpt(buf)).not.toBeNull();
     // The OPT carries EDE 15 (Blocked).
     expect(inspectWireResponse(buf, parseBlockSignals(["ede:15"])).blocked).toBe(true);
   });
@@ -114,25 +113,5 @@ describe("RFC 6891 Section 7: no OPT record for a client that sent none", () => 
     const buf = await body((await dispatch(post(plainQuery()), { env: { UPSTREAM_SERVERS: ONE } })).response);
     expect(buf[3] & 0x0f).toBe(2);
     expect(arcount(buf)).toBe(0);
-  });
-});
-
-describe("stripOptRecord / hasOptRecord", () => {
-  it("removes only the OPT record and fixes ARCOUNT", () => {
-    const plain = buildDnsResponse("a.example.com", "1.2.3.4", 300);
-    const stripped = stripOptRecord(withOpt(plain));
-    expect(stripped).toEqual(plain);
-  });
-
-  it("leaves a message without an OPT untouched", () => {
-    const plain = buildDnsResponse("a.example.com", "1.2.3.4", 300);
-    expect(stripOptRecord(plain)).toBe(plain);
-    expect(stripOptRecord(new Uint8Array(4))).toHaveLength(4);
-  });
-
-  it("tells EDNS queries from plain ones", () => {
-    expect(hasOptRecord(ednsQuery())).toBe(true);
-    expect(hasOptRecord(plainQuery())).toBe(false);
-    expect(hasOptRecord(null)).toBe(false);
   });
 });

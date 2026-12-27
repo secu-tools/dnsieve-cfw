@@ -12,7 +12,8 @@ import { Readable, Writable } from "node:stream";
 
 export function connect({ hostname, port }, options = {}) {
   if (options.secureTransport !== "on") throw new Error("only secureTransport \"on\" is provided");
-  const socket = tls.connect({ host: hostname, port, servername: hostname, rejectUnauthorized: true });
+  const host = hostname.replace(/^\[|\]$/g, ""); // an IPv6 address comes in brackets
+  const socket = tls.connect({ host, port, servername: host, rejectUnauthorized: true });
   const opened = new Promise((resolve, reject) => {
     socket.once("secureConnect", () => resolve({}));
     socket.once("error", reject);

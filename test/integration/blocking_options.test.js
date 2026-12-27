@@ -36,7 +36,7 @@ describe("buildBlockedResponse", () => {
     const a = buildBlockedResponse(buildDnsQuery("ads.example", 1), "null", { ttl: 60, ipv4: parseIP("192.0.2.66") });
     expect(wireToJson(a).Answer).toEqual([{ name: "ads.example.", type: 1, TTL: 60, data: "192.0.2.66" }]);
     const aaaa = buildBlockedResponse(buildDnsQuery("ads.example", 28), "null", { ttl: 60, ipv6: parseIP("2001:db8::66") });
-    expect(wireToJson(aaaa).Answer[0]).toMatchObject({ type: 28, data: "2001:db8:0:0:0:0:0:66" });
+    expect(wireToJson(aaaa).Answer[0]).toMatchObject({ type: 28, data: "2001:db8::66" });
   });
 
   it("defaults to 0.0.0.0 and :: in null mode", () => {
@@ -197,6 +197,8 @@ describe("settings validation", () => {
     [{ STALE_MAX_AGE: "604801" }, 'STALE_MAX_AGE="604801" is invalid, must be 1 to 604800'],
     [{ STALE_TTL: "0" }, 'STALE_TTL="0" is invalid, must be 1 to 3600 (RFC 8767 requires more than 0)'],
     [{ STALE_RECHECK: "301" }, 'STALE_RECHECK="301" is invalid, must be 1 to 300'],
+    [{ FAILURE_TTL: "0" }, 'FAILURE_TTL="0" is invalid, must be 1 to 300 (RFC 9520)'],
+    [{ FAILURE_TTL: "301" }, 'FAILURE_TTL="301" is invalid, must be 1 to 300 (RFC 9520)'],
     [{ STALE_CLIENT_TIMEOUT_MS: "-1" }, 'STALE_CLIENT_TIMEOUT_MS="-1" is invalid, must be 0 to 2147483647 (0 = off)'],
   ])("rejects %j", (env, message) => {
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -207,7 +209,7 @@ describe("settings validation", () => {
     const cfg = getConfig({
       BLOCKING_IPV4: "192.0.2.1", BLOCKING_IPV6: "2001:db8::1", BLOCKING_EDE_CODE: "16",
       BLOCKING_EDE_TEXT: "Censored ({source}) {source}", ANY_QUERIES: "minimal_udp", ANY_TTL: "0",
-      LOCAL_ZONES_EXCLUDE: '["home.arpa"]', STALE_MAX_AGE: "604800", STALE_TTL: "3600", STALE_RECHECK: "1",
+      LOCAL_ZONES_EXCLUDE: '["home.arpa"]', STALE_MAX_AGE: "604800", STALE_TTL: "3600", STALE_RECHECK: "1", FAILURE_TTL: "300",
     });
     expect(cfg.CONFIG_ERRORS).toEqual([]);
     expect([cfg.BLOCKING_IPV4, cfg.BLOCKING_IPV6, cfg.BLOCKING_EDE_CODE]).toEqual(["192.0.2.1", "2001:db8::1", 16]);
@@ -220,7 +222,7 @@ describe("settings validation", () => {
       BLOCKING_IPV4: "0.0.0.0", BLOCKING_IPV6: "::", BLOCKING_EDE_CODE: 0, BLOCKING_EDE_TEXT: "Blocked ({source})",
       BLOCK_ALL_TYPES: true, ANY_QUERIES: "minimal", ANY_TTL: 3600, SCRUB_RESPONSES: true,
       LOCAL_ZONES_ENABLED: true, LOCAL_ZONES_EXCLUDE: [],
-      SERVE_STALE: true, STALE_MAX_AGE: 86400, STALE_TTL: 30, STALE_RECHECK: 30, STALE_CLIENT_TIMEOUT_MS: 1800,
+      SERVE_STALE: true, STALE_MAX_AGE: 86400, STALE_TTL: 30, STALE_RECHECK: 30, FAILURE_TTL: 2, STALE_CLIENT_TIMEOUT_MS: 1800,
       UPSTREAM_TIMEOUT_MS: 2000,
     });
   });
@@ -243,11 +245,13 @@ describe("settings validation", () => {
     getConfig({ BLOCKING_EDE_TEXT: "unused text" });
     getConfig({ LOCAL_ZONES_EXCLUDE: '["example.com"]' });
     getConfig({ STALE_RECHECK: "5" });
+    getConfig({ FAILURE_TTL: "31" });
     const lines = warn.mock.calls.map(c => c[0]);
     expect(lines).toContain('[DoH] BLOCKING_IPV4 has no effect with BLOCKING_MODE="nxdomain"; it is the answer of null mode');
     expect(lines).toContain("[DoH] BLOCKING_EDE_TEXT has no effect with BLOCKING_EDE_CODE = 0 (no EDE)");
     expect(lines).toContain('[DoH] LOCAL_ZONES_EXCLUDE: "example.com" is not a locally served zone; it has no effect');
     expect(lines.some(l => l.startsWith("[DoH] STALE_RECHECK=5 is below the 30 seconds"))).toBe(true);
+    expect(lines).toContain("[DoH] FAILURE_TTL=31 is above STALE_RECHECK=30, which is used instead");
   });
 });
 

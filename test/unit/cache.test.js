@@ -183,7 +183,7 @@ describe("putCache", () => {
     expect(cache.put).not.toHaveBeenCalled();
   });
 
-  it("swallows cache.put errors to avoid breaking request flow", async () => {
+  it("reports a cache.put error instead of throwing it", async () => {
     const cache = {
       put: vi.fn(async () => {
         throw new Error("cache backend unavailable");
@@ -192,7 +192,7 @@ describe("putCache", () => {
     const key = new Request("https://doh-cache.internal/aabbcc/json/example.com/A");
     const resp = new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
 
-    await expect(putCache(cache, key, resp, 1800)).resolves.toBeUndefined();
+    await expect(putCache(cache, key, resp, 1800)).resolves.toBe(false);
     expect(cache.put).toHaveBeenCalledTimes(1);
   });
 });
@@ -254,7 +254,7 @@ describe("Cache - Security & Malformed Inputs", () => {
   it("URL-encodes path separators in ?name= to prevent cache key traversal", () => {
     // encodeURIComponent encodes '/' as '%2F', so path segments cannot traverse
     // the doh-cache.internal base URL hierarchy.
-    const url = makeUrl("?name=../../../etc/passwd&type=A");
+    const url = makeUrl("?name=a/b/etc/passwd&type=A");
     const key = buildCacheKey("aabbcc", url, null);
     // Slashes must be percent-encoded so they do not form real path segments
     expect(key.url).toContain("%2F");
@@ -265,7 +265,7 @@ describe("Cache - Security & Malformed Inputs", () => {
   });
 
   it("handles extremely long domain names", () => {
-    const longName = "a".repeat(255) + ".com";
+    const longName = [63, 63, 63, 61].map(n => "a".repeat(n)).join(".");
     const url = makeUrl(`?name=${longName}&type=A`);
     const key = buildCacheKey("aabbcc", url, null);
     expect(key.url).toContain(longName);

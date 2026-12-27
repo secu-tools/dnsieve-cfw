@@ -190,8 +190,9 @@ export const BLOCKING_IPV6 = "::";
 export const BLOCKING_EDE_CODE = 0;
 
 // The EDE extra text. {source} names the upstream that made the block: its
-// name, or else the host of the server that answered. Empty sends the code
-// without text. Has no effect with BLOCKING_EDE_CODE = 0.
+// name, or else the full address of the server that answered. Name an upstream
+// whose address holds a profile ID, or clients are shown the ID. Empty sends the
+// code without text. Has no effect with BLOCKING_EDE_CODE = 0.
 export const BLOCKING_EDE_TEXT = "Blocked ({source})";
 
 // Applies a block to every record type of the name: once a lookup of A, AAAA
@@ -249,8 +250,16 @@ export const STALE_TTL = 30;
 
 // How long after a failed upstream lookup for a name its stale answer is
 // served without asking the upstreams again, in seconds (the RFC 8767 failure
-// recheck timer). Range 1-300. Kept per worker instance.
+// recheck timer). Also the wait before an unsuccessful background refresh is
+// repeated, and the most FAILURE_TTL grows to. Range 1-300. Kept per worker
+// instance.
 export const STALE_RECHECK = 30;
+
+// How long a lookup no upstream answered is remembered, in seconds: the same
+// query gets SERVFAIL (or a stale answer) without asking again (RFC 9520
+// Section 3.2). It doubles with each failure in a row, up to STALE_RECHECK.
+// Range 1-300. Kept per worker instance.
+export const FAILURE_TTL = 2;
 
 // The RFC 8767 client response timer, in milliseconds: when the upstreams have
 // not answered this long after a query arrived and a stale answer exists, the
@@ -264,6 +273,8 @@ const MAX_STALE_MAX_AGE = 604800;
 const MAX_STALE_TTL = 3600;
 const MAX_STALE_RECHECK = 300;
 const MIN_RECOMMENDED_STALE_RECHECK = 30;
+// RFC 9520 Section 3.2: at least 1 second and no more than 5 minutes.
+const MAX_FAILURE_TTL = 300;
 // RFC 2181 Section 8: the largest TTL a record may carry.
 const MAX_RECORD_TTL = 0x7fffffff;
 // Most bytes of BLOCKING_EDE_TEXT, which goes into every blocked reply.
@@ -578,7 +589,7 @@ const SETTINGS_CACHE = new Map();
 const COMPILED_KEYS = [
   "BLOCKING_MODE", "BLOCKING_IPV4", "BLOCKING_IPV6", "BLOCKING_EDE_CODE", "BLOCKING_EDE_TEXT",
   "ANY_QUERIES", "ANY_TTL", "LOCAL_ZONES_EXCLUDE",
-  "SERVE_STALE", "STALE_MAX_AGE", "STALE_TTL", "STALE_RECHECK", "STALE_CLIENT_TIMEOUT_MS", "UPSTREAM_TIMEOUT_MS",
+  "SERVE_STALE", "STALE_MAX_AGE", "STALE_TTL", "STALE_RECHECK", "FAILURE_TTL", "STALE_CLIENT_TIMEOUT_MS", "UPSTREAM_TIMEOUT_MS",
 ];
 
 // An integer setting within [min, max]; a value that is not an integer or out
@@ -688,6 +699,10 @@ function compileSettings(env) {
   if (!isUnset(env.STALE_RECHECK) && staleRecheck < MIN_RECOMMENDED_STALE_RECHECK) {
     warnings.push(`STALE_RECHECK=${staleRecheck} is below the ${MIN_RECOMMENDED_STALE_RECHECK} seconds RFC 8767 recommends; failing upstreams will be retried more often`);
   }
+  const failureTtl = intSetting(env, "FAILURE_TTL", FAILURE_TTL, 1, MAX_FAILURE_TTL, errors, " (RFC 9520)");
+  if (failureTtl > Math.max(staleRecheck, FAILURE_TTL)) {
+    warnings.push(`FAILURE_TTL=${failureTtl} is above STALE_RECHECK=${staleRecheck}, which is used instead`);
+  }
   let staleClientTimeout = intSetting(env, "STALE_CLIENT_TIMEOUT_MS", STALE_CLIENT_TIMEOUT_MS, 0, 0x7fffffff, errors, " (0 = off)");
   if (staleClientTimeout > 0 && staleClientTimeout >= timeout) {
     if (isUnset(env.STALE_CLIENT_TIMEOUT_MS)) {
@@ -716,6 +731,7 @@ function compileSettings(env) {
     staleMaxAge,
     staleTtl,
     staleRecheck,
+    failureTtl,
     staleClientTimeout,
   };
 }
@@ -819,6 +835,7 @@ export function getConfig(env = {}) {
     STALE_MAX_AGE:                     s.staleMaxAge,
     STALE_TTL:                         s.staleTtl,
     STALE_RECHECK:                     s.staleRecheck,
+    FAILURE_TTL:                       s.failureTtl,
     STALE_CLIENT_TIMEOUT_MS:           s.staleClientTimeout,
   };
 }

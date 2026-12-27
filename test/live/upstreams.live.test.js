@@ -2,7 +2,7 @@
 // Copyright (c) 2020-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
 //
 // test/live/upstreams.live.test.js
-// Runs the worker's own upstream code (queryServer and askUpstream: query
+// Runs the worker's own upstream code (queryServer and askUpstreams: query
 // building, EDNS privacy processing, upstream padding, reply filtering and
 // block-signal inspection) against the real default upstreams, over each of
 // their servers. The defaults are DoH only, so Quad9 is also asked as a group
@@ -17,7 +17,7 @@
 // Run with: npm run test:live
 
 import { describe, it, expect } from "vitest";
-import { queryServer, askUpstream } from "../../src/upstream.js";
+import { queryServer, askUpstreams } from "../../src/upstream.js";
 import { getConfig, UPSTREAM_SERVERS } from "../../src/config.js";
 import { buildDnsQueryWithDo, bytesToBase64url } from "../../src/dns.js";
 import { SAFE_DOMAINS, UPSTREAM_TEST_DOMAINS } from "./domains.js";
@@ -81,8 +81,8 @@ for (const padding of ["true", "false"]) {
 
       it(`${upstream.name} as a group (${upstream.strategy}): ${blocked} is blocked, ${SAFE_DOMAINS[0]} is not`, async () => {
         const stragglers = [];
-        const b = await askUpstream(index, upstream, request(blocked, "wire POST"), cfg, stragglers);
-        const s = await askUpstream(index, upstream, request(SAFE_DOMAINS[0], "wire POST"), cfg, stragglers);
+        const b = await askUpstreams([upstream], request(blocked, "wire POST"), cfg, stragglers)[0];
+        const s = await askUpstreams([upstream], request(SAFE_DOMAINS[0], "wire POST"), cfg, stragglers)[0];
         await Promise.allSettled(stragglers);
         expect(b.ok && b.blocked, `block signal: ${b.signal || "none"}`).toBe(true);
         expect(s.ok && !s.blocked).toBe(true);
