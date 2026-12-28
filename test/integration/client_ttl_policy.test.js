@@ -5,6 +5,7 @@
 // The TTLs a client is given, through the real request path:
 //   MIN_CACHE_TTL_FLOOR              record floor
 //   MIN_NEGATIVE_TTL                 negative SOA floor
+//   STALE_TTL                        cap of an answer some upstream did not confirm
 //   CLIENT_BLOCKED_CACHE_TTL_SECONDS blocked reply TTL
 //   WORKER_CACHE_TTL_SECONDS         edge lifetime floor
 //   WORKER_BLOCKED_CACHE_TTL_SECONDS edge lifetime of a block
@@ -330,5 +331,86 @@ describe("Cache-Control on other replies", () => {
     const { response } = await dispatch(post("cdn.example.com"), { env: { UPSTREAM_SERVERS: ONE, DEBUG: "false" } });
     expect(response.headers.get("Cache-Control")).toBe("public, max-age=600");
     expect(response.headers.get("X-Client-Cache-TTL")).toBe(null);
+  });
+});
+
+describe("answers that not every upstream confirmed", () => {
+  const wire = reply => new Response(reply, { headers: { "Content-Type": "application/dns-message" } });
+  // u1 and u2 each reply with the bytes given, or fail when given null.
+  const upstreams = (u1, u2) => vi.fn(async (url) => {
+    const reply = String(url.url ?? url).includes("//u1.") ? u1 : u2;
+    if (!reply) throw new Error("down");
+    return wire(reply);
+  });
+  const env = (more = {}) => ({ UPSTREAM_SERVERS: TWO, ...more });
+  const name = "some.example.com";
+  const answer = (ttl) => buildDnsResponse(name, "1.2.3.4", ttl);
+  const nxdomain = (ttl) => buildDnsResponse(name, "", ttl, 3, 1);
+
+  it("get at most STALE_TTL when an upstream failed, and are not cached", async () => {
+    globalThis.fetch = upstreams(answer(86400), null);
+    const cache = makeFakeCache();
+    const { response } = await dispatch(post(name), { cache, env: env() });
+    expect(records(await body(response))).toEqual([{ section: "an", type: 1, ttl: 30 }]);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=30");
+    expect(cache.store.size).toBe(0);
+  });
+
+  it("keep a lower upstream TTL, 0 included", async () => {
+    for (const ttl of [5, 0]) {
+      globalThis.fetch = upstreams(null, answer(ttl));
+      const { response } = await dispatch(post(name), { env: env() });
+      expect(records(await body(response))[0].ttl).toBe(ttl);
+      expect(response.headers.get("Cache-Control")).toBe(`public, max-age=${ttl}`);
+    }
+  });
+
+  it("follow the STALE_TTL setting, also with SERVE_STALE off", async () => {
+    globalThis.fetch = upstreams(answer(86400), null);
+    const { response } = await dispatch(post(name), { env: env({ STALE_TTL: "7", SERVE_STALE: "false" }) });
+    expect(records(await body(response))[0].ttl).toBe(7);
+  });
+
+  it("are not raised to MIN_NEGATIVE_TTL", async () => {
+    globalThis.fetch = upstreams(nxdomain(300), null);
+    const { response } = await dispatch(post(name), { env: env() });
+    const [soa] = records(await body(response));
+    expect(soa).toMatchObject({ section: "ns", type: 6, ttl: 30 });
+    expect(soa.minimum).toBe(records(nxdomain(300))[0].minimum);
+  });
+
+  it("are the same when the upstreams disagree on whether the name exists", async () => {
+    for (const [a, b] of [[nxdomain(300), answer(300)], [answer(300), nxdomain(300)]]) {
+      globalThis.fetch = upstreams(a, b);
+      const cache = makeFakeCache();
+      const { response } = await dispatch(post(name), { cache, env: env() });
+      expect(records(await body(response))[0].ttl).toBe(30);
+      expect(cache.store.size).toBe(0);
+    }
+  });
+
+  it("are the same for a JSON client", async () => {
+    globalThis.fetch = vi.fn(async (u, i) => {
+      if (String(u.url ?? u).includes("//u2.")) throw new Error("down");
+      return wireReplyResponse({ Answer: [{ name: `${name}.`, type: 1, TTL: 3600, data: "1.2.3.4" }] }, sentQuery(u, i));
+    });
+    const { response } = await dispatch(jsonGet(name), { env: env() });
+    expect((await response.json()).Answer.map(r => r.TTL)).toEqual([30]);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=30");
+  });
+
+  it("do not carry the internal mark unless DEBUG is on", async () => {
+    globalThis.fetch = upstreams(answer(300), null);
+    expect((await dispatch(post(name), { env: env({ DEBUG: "false" }) })).response.headers.get("X-Cacheable")).toBe(null);
+    expect((await dispatch(post(name), { env: env({ DEBUG: "true" }) })).response.headers.get("X-Cacheable")).toBe("false");
+  });
+
+  it("leave a block, and an answer every upstream gave, as they were", async () => {
+    globalThis.fetch = upstreams(buildDnsResponse(name, "0.0.0.0", 300), null);
+    const blocked = await dispatch(post(name), { env: env() });
+    expect(blocked.response.headers.get("Cache-Control")).toBe("public, max-age=86400");
+    globalThis.fetch = upstreams(answer(20), answer(20));
+    const complete = await dispatch(post(name), { env: env() });
+    expect(complete.response.headers.get("Cache-Control")).toBe("public, max-age=600");
   });
 });

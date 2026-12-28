@@ -156,7 +156,8 @@ async function applyClientEdns(response, dnsId, clientQuery, jsonName, nsidValue
  * the time its cached entry has left; any other answer gets the record floor
  * (MIN_CACHE_TTL_FLOOR) and the negative-caching minimum (MIN_NEGATIVE_TTL).
  * The SOA MINIMUM is raised only for clients without DNSSEC: it is covered by
- * the SOA's signature.
+ * the SOA's signature. A stale answer, and one some upstream did not confirm,
+ * get STALE_TTL instead: exactly, and at most.
  */
 function clientTtlPolicy(headers, clientWantsDo, cfg) {
   // A local answer (local zone, minimal ANY) keeps the TTLs it was built with.
@@ -169,6 +170,11 @@ function clientTtlPolicy(headers, clientWantsDo, cfg) {
   if (headers.get("X-Stale") === "true") {
     const t = cfg.STALE_TTL;
     return { cap: t, floor: t, negMin: 0, negMinimum: false, blocked: verdict === "true" };
+  }
+  // An answer that must not be cached here (see selectOutcome) is only good
+  // until the next lookup, which may find a block: no minimum applies to it.
+  if (headers.get("X-Cacheable") === "false") {
+    return { cap: cfg.STALE_TTL, floor: 0, negMin: 0, negMinimum: false, blocked: false };
   }
   const cap = cacheTimeLeft(headers);
   if (verdict === "true") {
@@ -248,6 +254,7 @@ const DIAGNOSTIC_HEADERS = [
   "X-Blocking-Mode",
   "X-Upstream-Index",
   "X-All-Responded",
+  "X-Cacheable",
   "X-Client-Cache-TTL",
   "X-Profile-Id",
   "X-Worker-Version",
@@ -425,7 +432,9 @@ function hasNxdomainDisagreement(results) {
 //   2. Otherwise the best clean answer (see pickBestResult); cacheable when
 //      every upstream answered and they agree on NXDOMAIN.
 // A partial fan-out never caches a clean answer: a transient failure of the
-// blocking upstream would otherwise un-block the domain for every client.
+// blocking upstream would otherwise un-block the domain for every client. For
+// the same reason the client may keep one for a short time only (see
+// clientTtlPolicy).
 // Returns null when no upstream produced a usable answer.
 function selectOutcome(results, rq) {
   const blocked = results.find(r => r && r.ok && r.blocked);
@@ -435,12 +444,10 @@ function selectOutcome(results, rq) {
   const best = pickBestResult(results);
   if (!best) return null;
   const complete = allResponded(results);
-  return {
-    result: best,
-    isBlocked: false,
-    cacheable: complete && !hasNxdomainDisagreement(results),
-    resp: buildResponse(best, rq.profileId, false, complete),
-  };
+  const cacheable = complete && !hasNxdomainDisagreement(results);
+  const resp = buildResponse(best, rq.profileId, false, complete);
+  if (!cacheable) resp.headers.set("X-Cacheable", "false");
+  return { result: best, isBlocked: false, cacheable, resp };
 }
 
 /**

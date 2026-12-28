@@ -21,7 +21,7 @@ and commit sha, steps to reproduce, and a screenshot when possible.
 
 ## Script Privacy
 
-The app communicates only with the upstream DoH servers you configure. No telemetry, no
+The app communicates only with the upstream servers you configure. No telemetry, no
 callbacks, no surprises. Feel free to read through the code to verify.
 
 ## What it does
@@ -253,6 +253,8 @@ iOS/macOS) ignore `Cache-Control`. `max-age` is the lowest TTL in the reply; for
 with no answers, never above its SOA MINIMUM (RFC 8484 Section 5.1).
 
 - **Answers:** `max(upstream TTL, MIN_CACHE_TTL_FLOOR)`.
+- **Unconfirmed answers** (an upstream failed, or they disagree on whether the name exists):
+  `min(upstream TTL, STALE_TTL)`, with no minimum. They are not cached at the edge.
 - **Cache hits:** `max(min(upstream TTL, max(1, seconds left)), MIN_CACHE_TTL_FLOOR)`. An upstream
   TTL of 0 stays 0 without a floor, and `MIN_CACHE_TTL_FLOOR` can outlast the entry.
 - **Negative answers (NXDOMAIN / NODATA):** the SOA TTL is raised to `MIN_NEGATIVE_TTL` (its
@@ -286,7 +288,7 @@ When the upstreams fail, an expired answer from the cache is served instead of S
 |---|---|---|
 | `SERVE_STALE` | `"true"` | Serve expired answers when the upstreams fail or are slow |
 | `STALE_MAX_AGE` | `"86400"` | Seconds an answer is kept after it expires (1 to 604800) |
-| `STALE_TTL` | `"30"` | TTL of the records in a stale answer (1 to 3600) |
+| `STALE_TTL` | `"30"` | TTL of the records in a stale answer (1 to 3600). Also the highest TTL of an unconfirmed answer (see [Cache TTLs](#cache-ttls)) |
 | `STALE_RECHECK` | `"30"` | After a failed lookup, seconds to keep serving the stale answer before asking again (1 to 300). Also the wait before an unsuccessful background refresh is repeated |
 | `FAILURE_TTL` | `"2"` | Seconds a lookup no upstream answered is not repeated (1 to 300); doubles with each failure in a row, up to `STALE_RECHECK` |
 | `STALE_CLIENT_TIMEOUT_MS` | `"1800"` | Serve the stale answer if the upstreams take longer than this; the lookup still finishes and updates the cache. `0` = only on failure. Ignored unless below `UPSTREAM_TIMEOUT_MS` |
@@ -418,6 +420,7 @@ below are added only when `DEBUG = "true"`, to keep responses small.
 | `X-Blocking-Mode` | `null` | Blocking mode used (only on blocked responses) |
 | `X-Upstream-Index` | `0` | Index of the upstream that provided the result |
 | `X-All-Responded` | `true` | Whether all upstreams responded before the result was returned |
+| `X-Cacheable` | `false` | The answer is unconfirmed and was not cached (only on such answers) |
 | `X-Client-Cache-TTL` | `1800` | The `Cache-Control: max-age` value |
 | `X-Worker-Version` | `1.0.0` | Version of the deployed worker |
 

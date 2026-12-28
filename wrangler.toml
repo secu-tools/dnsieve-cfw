@@ -88,7 +88,7 @@ CACHE_RENEW_PERCENT              = "10"     # 0 = off
 # ---------------------------------------------------------------------------
 SERVE_STALE                      = "true"
 STALE_MAX_AGE                    = "86400"  # 1 to 604800 seconds
-STALE_TTL                        = "30"     # TTL of every stale record, 1 to 3600
+STALE_TTL                        = "30"     # TTL of every stale record, and the most for an unconfirmed answer, 1 to 3600
 STALE_RECHECK                    = "30"     # seconds before a failed lookup is retried, 1 to 300
 STALE_CLIENT_TIMEOUT_MS          = "1800"   # serve stale after this long; 0 = only on failure
 FAILURE_TTL                      = "2"      # seconds a failed lookup is not repeated, 1 to 300; doubles up to STALE_RECHECK

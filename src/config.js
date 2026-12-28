@@ -245,7 +245,8 @@ export const SERVE_STALE = true;
 export const STALE_MAX_AGE = 86400;
 
 // TTL of every record in a stale answer, in seconds. RFC 8767 Section 4
-// requires more than 0 and recommends 30. Range 1-3600.
+// requires more than 0 and recommends 30. Also the highest TTL of an answer
+// that not every upstream confirmed. Range 1-3600.
 export const STALE_TTL = 30;
 
 // How long after a failed upstream lookup for a name its stale answer is
