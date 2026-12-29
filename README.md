@@ -71,7 +71,19 @@ and fans them out concurrently to multiple upstream DNS providers (DoH or DoT). 
 
 ## Deployment
 
-### Option 1 - Cloudflare Builds (git-integrated)
+### Option 1 - Deploy button
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/secu-tools/dnsieve-cfw)
+
+You need a Cloudflare account and a GitHub or GitLab account. Cloudflare copies this project
+to a new repository in your account, then builds and deploys it. The default settings work as
+they are; to change them, edit `wrangler.toml` in your new repository
+(see [Configuration](#configuration)).
+
+The new repository is a copy, not a fork, so it has no **Sync fork** button for later
+versions. If you want that, use option 2.
+
+### Option 2 - Fork and Cloudflare Builds
 
 > [!IMPORTANT]
 > Cloudflare Builds can only connect to a repository you own. Fork this project to your own
@@ -88,7 +100,7 @@ Every push to the connected branch triggers a build and deploy automatically:
 
 Non-production branches upload a preview version by default without making it live.
 
-### Option 2 - Wrangler CLI (manual / CI)
+### Option 3 - Wrangler CLI (manual / CI)
 
 ```sh
 npm install
